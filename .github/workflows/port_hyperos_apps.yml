@@ -125,13 +125,7 @@ jobs:
           for part in product system system_ext mi_ext; do
             IMG="$WORKDIR/imgs/${part}.img"
             [ -f "$IMG" ] || continue
-            FS=$(python3 -c '
-import struct, sys
-with open(sys.argv[1], "rb") as f:
-    f.seek(1024); e = struct.unpack("<I", f.read(4))[0]
-    f.seek(1080); x = struct.unpack("<H", f.read(2))[0]
-print("erofs" if e == 0xE0F5E1E2 else ("ext4" if x == 0xEF53 else "unknown"))
-' "$IMG")
+            FS=$(python3 -c 'import struct, sys; f=open(sys.argv[1],"rb"); f.seek(1024); e=struct.unpack("<I",f.read(4))[0]; f.seek(1080); x=struct.unpack("<H",f.read(2))[0]; print("erofs" if e==0xE0F5E1E2 else ("ext4" if x==0xEF53 else "unknown"))' "$IMG")
             echo ">>> Extracting ${part}.img ($FS)..."
             if [ "$FS" = "erofs" ]; then
               extract.erofs -i "$IMG" -x -s -T"$(nproc)" -o "$WORKDIR/tree"
