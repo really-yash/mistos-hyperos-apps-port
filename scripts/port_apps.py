@@ -1,0 +1,923 @@
+#!/usr/bin/env python3
+"""
+Audit and port HyperOS Gallery, Weather, and File Manager from an unpacked ROM
+into:
+  1. A detailed forensic & dependency audit report (audit/)
+  2. A KernelSU / Magisk flashable test module (ksu_module/)
+  3. An AOSP / MistOS 17 device-tree prebuilt addon package (mistos_dt/)
+"""
+
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+
+ANDROID_NS = "http://schemas.android.com/apk/res/android"
+ET.register_namespace("android", ANDROID_NS)
+
+TARGET_SPECS = {
+    "gallery": {
+        "packages": ["com.miui.gallery", "com.miui.mediaeditor"],
+        "dir_hints": ["miuigallery", "gallery", "mimediaeditor", "mediaeditor"],
+        "media_storage": True,
+        "location": False,
+    },
+    "weather": {
+        "packages": ["com.miui.weather2"],
+        "dir_hints": ["weather", "miuiweather"],
+        "media_storage": False,
+        "location": True,
+    },
+    "filemanager": {
+        "packages": ["com.android.fileexplorer", "com.mi.android.globalfileexplorer"],
+        "dir_hints": ["fileexplorer", "mifileexplorer", "globalfileexplorer"],
+        "media_storage": True,
+        "location": False,
+    },
+}
+
+ALL_TARGET_PKGS = {
+    p: category
+    for category, spec in TARGET_SPECS.items()
+    for p in spec["packages"]
+}
+
+REQUIRED_MEDIA_PERMS = [
+    "android.permission.READ_MEDIA_IMAGES",
+    "android.permission.READ_MEDIA_VIDEO",
+    "android.permission.READ_MEDIA_AUDIO",
+    "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
+    "android.permission.ACCESS_MEDIA_LOCATION",
+    "android.permission.READ_EXTERNAL_STORAGE",
+    "android.permission.WRITE_EXTERNAL_STORAGE",
+    "android.permission.MANAGE_EXTERNAL_STORAGE",
+    "android.permission.MANAGE_MEDIA",
+    "android.permission.WRITE_MEDIA_STORAGE",
+    "android.permission.QUERY_ALL_PACKAGES",
+]
+
+RUNTIME_MEDIA_PERMS = [
+    "android.permission.READ_MEDIA_IMAGES",
+    "android.permission.READ_MEDIA_VIDEO",
+    "android.permission.READ_MEDIA_AUDIO",
+    "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
+    "android.permission.ACCESS_MEDIA_LOCATION",
+    "android.permission.READ_EXTERNAL_STORAGE",
+    "android.permission.WRITE_EXTERNAL_STORAGE",
+]
+
+RUNTIME_LOCATION_PERMS = [
+    "android.permission.ACCESS_FINE_LOCATION",
+    "android.permission.ACCESS_COARSE_LOCATION",
+    "android.permission.ACCESS_BACKGROUND_LOCATION",
+]
+
+# Standard AOSP/AndroidX uses-library names that exist in MistOS 17
+AOSP_KNOWN_LIBS = {
+    "org.apache.http.legacy",
+    "android.test.base",
+    "android.test.mock",
+    "android.test.runner",
+    "android.ext.adservices",
+    "androidx.window.extensions",
+    "androidx.window.sidecar",
+    "androidx.camera.extensions.impl",
+    "com.android.location.provider",
+    "com.google.android.maps",
+}
+
+# System-level / non-runtime / privileged permissions typically allowlisted in privapp-permissions
+PRIV_PERM_CANDIDATES = {
+    "android.permission.WRITE_MEDIA_STORAGE",
+    "android.permission.WRITE_SECURE_SETTINGS",
+    "android.permission.MANAGE_MEDIA",
+    "android.permission.MEDIA_CONTENT_CONTROL",
+    "android.permission.INTERACT_ACROSS_USERS",
+    "android.permission.INTERACT_ACROSS_USERS_FULL",
+    "android.permission.MANAGE_USERS",
+    "android.permission.START_ACTIVITIES_FROM_BACKGROUND",
+    "android.permission.START_FOREGROUND_SERVICES_FROM_BACKGROUND",
+    "android.permission.STOP_APP_SWITCHES",
+    "android.permission.REAL_GET_TASKS",
+    "android.permission.GET_TASKS",
+    "android.permission.STATUS_BAR",
+    "android.permission.READ_PRIVILEGED_PHONE_STATE",
+    "android.permission.MODIFY_PHONE_STATE",
+    "android.permission.MOUNT_UNMOUNT_FILESYSTEMS",
+    "android.permission.ACCESS_MTP",
+    "android.permission.PACKAGE_USAGE_STATS",
+    "android.permission.DELETE_PACKAGES",
+    "android.permission.INSTALL_PACKAGES",
+    "android.permission.CLEAR_APP_CACHE",
+    "android.permission.READ_LOGS",
+    "android.permission.DUMP",
+    "android.permission.SET_ACTIVITY_WATCHER",
+    "android.permission.CONTROL_LOCATION_UPDATES",
+    "android.permission.UPDATE_APP_OPS_STATS",
+    "android.permission.SUBSTITUTE_NOTIFICATION_APP_NAME",
+    "android.permission.LOCAL_MAC_ADDRESS",
+    "android.permission.READ_WIFI_CREDENTIAL",
+    "android.permission.SCHEDULE_EXACT_ALARM",
+    "android.permission.ACCESS_CACHE_FILESYSTEM",
+    "android.permission.LOADER_USAGE_STATS",
+    "android.permission.READ_SEARCH_INDEXABLES",
+}
+
+
+def run_cmd(cmd, check=True, capture=True):
+    return subprocess.run(
+        cmd,
+        check=check,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+    )
+
+
+def aapt2_badging(apk_path: Path):
+    res = run_cmd(["aapt2", "dump", "badging", str(apk_path)], check=False)
+    info = {
+        "package": "",
+        "version_code": "",
+        "version_name": "",
+        "sdk_version": "",
+        "target_sdk": "",
+        "uses_permissions": [],
+        "uses_libraries": [],
+        "raw": res.stdout or res.stderr,
+    }
+    for line in res.stdout.splitlines():
+        if line.startswith("package:"):
+            m = re.search(r"name='([^']+)'", line)
+            if m:
+                info["package"] = m.group(1)
+            m = re.search(r"versionCode='([^']+)'", line)
+            if m:
+                info["version_code"] = m.group(1)
+            m = re.search(r"versionName='([^']+)'", line)
+            if m:
+                info["version_name"] = m.group(1)
+        elif line.startswith("sdkVersion:"):
+            info["sdk_version"] = line.split(":", 1)[1].strip().strip("'")
+        elif line.startswith("targetSdkVersion:"):
+            info["target_sdk"] = line.split(":", 1)[1].strip().strip("'")
+        elif line.startswith("uses-permission:") or line.startswith("uses-permission-sdk-23:"):
+            m = re.search(r"name='([^']+)'", line)
+            if m and m.group(1) not in info["uses_permissions"]:
+                info["uses_permissions"].append(m.group(1))
+        elif line.startswith("uses-library:") or line.startswith("uses-library-not-required:"):
+            m = re.search(r"'([^']+)'", line)
+            if m:
+                req = not line.startswith("uses-library-not-required:")
+                info["uses_libraries"].append((m.group(1), req))
+    return info
+
+
+def readelf_needed(so_path: Path):
+    res = run_cmd(["readelf", "-d", str(so_path)], check=False)
+    needed = []
+    for line in res.stdout.splitlines():
+        if "(NEEDED)" in line:
+            m = re.search(r"Shared library:\s*\[([^\]]+)\]", line)
+            if m:
+                needed.append(m.group(1))
+    return needed
+
+
+def collect_rom_libs(rom_tree: Path):
+    """Map .so basename -> list of Paths in extracted ROM partitions."""
+    lib_map = {}
+    for part in ["product", "system", "system_ext", "mi_ext", "vendor"]:
+        for libdir_name in ["lib64", "lib"]:
+            d = rom_tree / part / libdir_name
+            if not d.is_dir():
+                continue
+            for p in d.rglob("*.so"):
+                if p.is_file():
+                    lib_map.setdefault(p.name, []).append(p)
+    return lib_map
+
+
+def collect_rom_privapp_xmls(rom_tree: Path, target_pkgs: set):
+    """Extract existing privapp-permissions & default-permissions entries from ROM."""
+    snippets = {pkg: [] for pkg in target_pkgs}
+    for xml_path in rom_tree.rglob("*.xml"):
+        if "permissions" not in str(xml_path):
+            continue
+        try:
+            text = xml_path.read_text(errors="ignore")
+        except OSError:
+            continue
+        for pkg in target_pkgs:
+            if pkg in text:
+                snippets[pkg].append((str(xml_path.relative_to(rom_tree)), text))
+    return snippets
+
+
+def find_target_apks(rom_tree: Path):
+    """Find target APKs across extracted partitions using folder hints + aapt2 badging."""
+    candidates = []
+    all_hints = {h for s in TARGET_SPECS.values() for h in s["dir_hints"]}
+
+    for part in ["product", "system_ext", "system", "mi_ext"]:
+        part_dir = rom_tree / part
+        if not part_dir.is_dir():
+            continue
+        for sub in ["priv-app", "app", "data-app"]:
+            base = part_dir / sub
+            if not base.is_dir():
+                continue
+            for app_dir in sorted(base.iterdir()):
+                if not app_dir.is_dir():
+                    continue
+                dlow = app_dir.name.lower()
+                apks = sorted(app_dir.glob("*.apk"))
+                if not apks:
+                    continue
+                # Fast check: name hint or scan APK package name if plausible
+                if any(h in dlow for h in all_hints) or "miui" in dlow or "mi" in dlow or "file" in dlow:
+                    main_apk = apks[0]
+                    badge = aapt2_badging(main_apk)
+                    pkg = badge["package"].lower()
+                    matched_cat = None
+                    for tpkg, cat in ALL_TARGET_PKGS.items():
+                        if pkg == tpkg.lower():
+                            matched_cat = cat
+                            break
+                    if matched_cat:
+                        candidates.append({
+                            "category": matched_cat,
+                            "package": badge["package"],
+                            "partition": part,
+                            "install_tier": sub,
+                            "app_dir": app_dir,
+                            "apk_path": main_apk,
+                            "badge": badge,
+                        })
+
+    # Fallback full scan if any category wasn't found by dir hints
+    found_pkgs = {c["package"].lower() for c in candidates}
+    if len({c["category"] for c in candidates}) < len(TARGET_SPECS):
+        for apk_path in rom_tree.rglob("*.apk"):
+            if "framework" in apk_path.parts or "overlay" in apk_path.parts:
+                continue
+            badge = aapt2_badging(apk_path)
+            pkg = badge["package"].lower()
+            if pkg in {p.lower() for p in ALL_TARGET_PKGS} and pkg not in found_pkgs:
+                rel = apk_path.relative_to(rom_tree)
+                part = rel.parts[0] if len(rel.parts) > 1 else "product"
+                tier = rel.parts[1] if len(rel.parts) > 2 else "priv-app"
+                cat = next(c for p, c in ALL_TARGET_PKGS.items() if p.lower() == pkg)
+                candidates.append({
+                    "category": cat,
+                    "package": badge["package"],
+                    "partition": part,
+                    "install_tier": tier,
+                    "app_dir": apk_path.parent,
+                    "apk_path": apk_path,
+                    "badge": badge,
+                })
+                found_pkgs.add(pkg)
+
+    return candidates
+
+
+def list_rom_framework_jars(rom_tree: Path):
+    """Catalog HyperOS/MIUI framework jars and extract class lists for audit."""
+    fw_classes = {}
+    fw_files = []
+    for part in ["system", "system_ext", "product", "mi_ext"]:
+        fw_dir = rom_tree / part / "framework"
+        if not fw_dir.is_dir():
+            continue
+        for item in sorted(fw_dir.iterdir()):
+            if item.suffix in {".jar", ".apk"} and any(
+                k in item.name.lower() for k in ["miui", "xiaomi", "hyper", "ext", "miai", "sdk"]
+            ):
+                fw_files.append(item)
+                # Try listing dex classes via baksmali or dexdump if present, or zip dex headers
+                try:
+                    with zipfile.ZipFile(item) as zf:
+                        dexes = [n for n in zf.namelist() if n.endswith(".dex")]
+                        fw_classes[str(item.relative_to(rom_tree))] = dexes
+                except Exception:
+                    fw_classes[str(item.relative_to(rom_tree))] = []
+    return fw_files, fw_classes
+
+
+def scan_smali_dependencies(decomp_dir: Path):
+    """
+    Scan decompiled smali directories for internal vs external HyperOS/MIUI references.
+    Returns dict of referenced miui/miuix/xiaomi packages split by defined-in-apk vs missing.
+    """
+    defined_classes = set()
+    ref_prefixes = ("Lmiui/", "Lmiuix/", "Lcom/miui/", "Landroid/os/Miui", "Landroid/provider/Miui", "Lcom/xiaomi/")
+    referenced = {}
+
+    smali_dirs = [d for d in decomp_dir.iterdir() if d.is_dir() and d.name.startswith("smali")]
+    for sd in smali_dirs:
+        for sf in sd.rglob("*.smali"):
+            rel = sf.relative_to(sd).with_suffix("").as_posix()
+            defined_classes.add(f"L{rel};")
+
+    cls_re = re.compile(r"(L(?:miui|miuix|com/miui|com/xiaomi|android/os/Miui|android/provider/Miui)[^;\s\)]+;)")
+    for sd in smali_dirs:
+        for sf in sd.rglob("*.smali"):
+            try:
+                txt = sf.read_text(errors="ignore")
+            except OSError:
+                continue
+            for m in cls_re.findall(txt):
+                if m not in defined_classes and m.startswith(ref_prefixes):
+                    pkg_key = "/".join(m.split("/")[:3])
+                    referenced.setdefault(pkg_key, set()).add(m)
+
+    return {
+        "defined_count": len(defined_classes),
+        "external_missing_packages": {k: sorted(v)[:10] for k, v in sorted(referenced.items())},
+        "external_missing_counts": {k: len(v) for k, v in sorted(referenced.items())},
+    }
+
+
+def patch_manifest(manifest_path: Path, pkg: str, add_media_perms: bool):
+    """
+    Safely patch AndroidManifest.xml for MistOS AOSP compatibility:
+      - Remove incompatible sharedUserId (e.g. android.uid.system)
+      - Mark HyperOS/MIUI-only <uses-library> as android:required="false"
+      - Ensure storage/media permissions and requestLegacyExternalStorage="true"
+    Returns summary dict of changes and final declared permissions.
+    """
+    tree = ET.parse(manifest_path)
+    root = tree.getroot()
+    changes = []
+
+    shared_uid_attr = f"{{{ANDROID_NS}}}sharedUserId"
+    if shared_uid_attr in root.attrib:
+        old_uid = root.attrib.pop(shared_uid_attr)
+        changes.append(f"Removed sharedUserId={old_uid}")
+
+    # Remove sharedUserLabel if sharedUserId was removed
+    shared_lbl_attr = f"{{{ANDROID_NS}}}sharedUserLabel"
+    if shared_lbl_attr in root.attrib:
+        root.attrib.pop(shared_lbl_attr)
+
+    existing_perms = set()
+    for elem in root.findall("uses-permission") + root.findall("uses-permission-sdk-23"):
+        name = elem.attrib.get(f"{{{ANDROID_NS}}}name")
+        if name:
+            existing_perms.add(name)
+
+    if add_media_perms:
+        for perm in REQUIRED_MEDIA_PERMS:
+            if perm not in existing_perms:
+                el = ET.Element("uses-permission")
+                el.set(f"{{{ANDROID_NS}}}name", perm)
+                root.insert(0, el)
+                existing_perms.add(perm)
+                changes.append(f"Added permission {perm}")
+
+    app = root.find("application")
+    if app is not None:
+        req_legacy = f"{{{ANDROID_NS}}}requestLegacyExternalStorage"
+        if add_media_perms and app.attrib.get(req_legacy) != "true":
+            app.set(req_legacy, "true")
+            changes.append("Set requestLegacyExternalStorage=true")
+
+        # Handle <uses-library>
+        for ul in list(app.findall("uses-library")):
+            lib_name = ul.attrib.get(f"{{{ANDROID_NS}}}name", "")
+            req_attr = f"{{{ANDROID_NS}}}required"
+            if lib_name and lib_name not in AOSP_KNOWN_LIBS:
+                if ul.attrib.get(req_attr) != "false":
+                    ul.set(req_attr, "false")
+                    changes.append(f"Set uses-library {lib_name} required=false")
+
+        # Handle <uses-native-library> if required=true for missing HyperOS libs
+        for unl in list(app.findall("uses-native-library")):
+            lib_name = unl.attrib.get(f"{{{ANDROID_NS}}}name", "")
+            req_attr = f"{{{ANDROID_NS}}}required"
+            if lib_name and unl.attrib.get(req_attr) != "false":
+                unl.set(req_attr, "false")
+                changes.append(f"Set uses-native-library {lib_name} required=false")
+
+    tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+    return changes, sorted(existing_perms)
+
+
+def ensure_signing_key(key_dir: Path):
+    pk8 = key_dir / "portkey.pk8"
+    x509 = key_dir / "portkey.x509.pem"
+    if pk8.exists() and x509.exists():
+        return pk8, x509
+    key_dir.mkdir(parents=True, exist_ok=True)
+    priv_pem = key_dir / "portkey_rsa.pem"
+    run_cmd([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048",
+        "-keyout", str(priv_pem), "-out", str(x509),
+        "-days", "10000", "-nodes",
+        "-subj", "/CN=MistOS HyperOS Apps Port/",
+    ])
+    run_cmd([
+        "openssl", "pkcs8", "-topk8", "-outform", "DER",
+        "-in", str(priv_pem), "-out", str(pk8), "-nocrypt",
+    ])
+    return pk8, x509
+
+
+def build_and_sign_apk(apk_path: Path, work_dir: Path, pkg: str, add_media_perms: bool, pk8: Path, x509: Path):
+    decomp_dir = work_dir / "decomp"
+    if decomp_dir.exists():
+        shutil.rmtree(decomp_dir)
+
+    # Decompile with apktool (keep dex as smali to analyze, rebuild cleanly)
+    res = run_cmd(["apktool", "d", "-f", "-o", str(decomp_dir), str(apk_path)], check=False)
+    if res.returncode != 0:
+        return None, {"error": f"apktool d failed: {res.stderr[:500]}"}
+
+    smali_audit = scan_smali_dependencies(decomp_dir)
+
+    manifest_path = decomp_dir / "AndroidManifest.xml"
+    manifest_changes, declared_perms = patch_manifest(manifest_path, pkg, add_media_perms)
+
+    unsigned_apk = work_dir / f"{apk_path.stem}-unsigned.apk"
+    aligned_apk = work_dir / f"{apk_path.stem}-aligned.apk"
+    signed_apk = work_dir / f"{apk_path.name}"
+
+    res_b = run_cmd(["apktool", "b", str(decomp_dir), "-o", str(unsigned_apk)], check=False)
+    if res_b.returncode != 0:
+        # Fallback: rebuild using --use-aapt2 if needed, or copy original manifest-only patch
+        return None, {
+            "error": f"apktool b failed: {(res_b.stderr or res_b.stdout)[-1000:]}",
+            "smali_audit": smali_audit,
+            "manifest_changes": manifest_changes,
+            "declared_perms": declared_perms,
+        }
+
+    run_cmd(["zipalign", "-f", "-p", "4", str(unsigned_apk), str(aligned_apk)])
+    run_cmd([
+        "apksigner", "sign",
+        "--key", str(pk8), "--cert", str(x509),
+        "--out", str(signed_apk), str(aligned_apk),
+    ])
+    run_cmd(["apksigner", "verify", str(signed_apk)])
+
+    return signed_apk, {
+        "smali_audit": smali_audit,
+        "manifest_changes": manifest_changes,
+        "declared_perms": declared_perms,
+    }
+
+
+def extract_apk_and_rom_libs(app_info, rom_lib_map: dict, out_lib_dir: Path):
+    """
+    Collect native .so libraries from inside the APK + APK folder lib/arm64*
+    and audit NEEDED dependencies against ROM libs.
+    """
+    bundled_so = set()
+    copied_extra = []
+    missing_needed = set()
+
+    # Check app_dir/lib/arm64*
+    dir_libs = []
+    for sub in ["lib/arm64", "lib/arm64-v8a"]:
+        d = app_info["app_dir"] / sub
+        if d.is_dir():
+            for p in d.glob("*.so"):
+                if p.is_file():
+                    dir_libs.append(p)
+                    bundled_so.add(p.name)
+
+    # Check libs inside APK zip
+    tmp_so_dir = out_lib_dir / "_tmp_inspect"
+    tmp_so_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(app_info["apk_path"]) as zf:
+        for name in zf.namelist():
+            if name.startswith("lib/arm64-v8a/") and name.endswith(".so"):
+                bn = os.path.basename(name)
+                bundled_so.add(bn)
+                target = tmp_so_dir / bn
+                with zf.open(name) as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                dir_libs.append(target)
+
+    # Copy any dir libs from extracted app_dir/lib/arm64 into out_lib_dir
+    out_lib_dir.mkdir(parents=True, exist_ok=True)
+    for p in list(dir_libs):
+        if p.parent.parent.name == "lib":  # came from app_dir/lib/arm64*
+            dest = out_lib_dir / p.name
+            if not dest.exists():
+                shutil.copy2(p, dest)
+
+    # Inspect NEEDED deps on arm64 libs and pull Xiaomi/HyperOS non-AOSP .so deps
+    checked = set()
+    queue = list(dir_libs)
+    while queue:
+        so_file = queue.pop(0)
+        if so_file.name in checked:
+            continue
+        checked.add(so_file.name)
+        for dep in readelf_needed(so_file):
+            if dep in bundled_so or dep in checked:
+                continue
+            # Only copy vendor/xiaomi/hyperos/private libs that live in ROM product/system_ext/system
+            # (skip bionic/standard AOSP ndk libs like libc.so, libm.so, liblog.so, libandroid.so, etc.)
+            is_xiaomi_or_private = any(
+                k in dep.lower()
+                for k in ["miui", "xiaomi", "mialgo", "gallery", "mediaeditor", "ffmpeg", "opencv", "arcsoft", "heif", "skia_mi", "continuity"]
+            )
+            if dep in rom_lib_map:
+                if is_xiaomi_or_private:
+                    # Prefer 64-bit path
+                    src_cand = sorted(rom_lib_map[dep], key=lambda x: ("lib64" not in str(x), str(x)))[0]
+                    dest = out_lib_dir / dep
+                    if not dest.exists():
+                        shutil.copy2(src_cand, dest)
+                        copied_extra.append(f"{dep} <- {src_cand}")
+                        bundled_so.add(dep)
+                        queue.append(dest)
+            else:
+                if is_xiaomi_or_private:
+                    missing_needed.add(dep)
+
+    # Clean up empty lib dirs if nothing was copied
+    shutil.rmtree(tmp_so_dir, ignore_errors=True)
+    if out_lib_dir.is_dir() and not any(out_lib_dir.iterdir()):
+        out_lib_dir.rmdir()
+        if out_lib_dir.parent.is_dir() and not any(out_lib_dir.parent.iterdir()):
+            out_lib_dir.parent.rmdir()
+    copied_paths = [out_lib_dir / ce.split(" <- ")[0] for ce in copied_extra if (out_lib_dir / ce.split(" <- ")[0]).exists()]
+    return sorted(bundled_so), copied_extra, sorted(missing_needed), copied_paths
+
+
+def generate_xmls(apps_meta: list, out_etc_dir: Path):
+    perm_dir = out_etc_dir / "permissions"
+    def_dir = out_etc_dir / "default-permissions"
+    sys_dir = out_etc_dir / "sysconfig"
+    perm_dir.mkdir(parents=True, exist_ok=True)
+    def_dir.mkdir(parents=True, exist_ok=True)
+    sys_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. privapp-permissions-hyperos-apps.xml
+    lines = ['<?xml version="1.0" encoding="utf-8"?>', "<permissions>"]
+    for app in apps_meta:
+        pkg = app["package"]
+        perms = set(app.get("declared_perms", []))
+        allow = sorted(p for p in perms if p in PRIV_PERM_CANDIDATES or "miui" in p.lower() or "xiaomi" in p.lower())
+        if not allow:
+            continue
+        lines.append(f'    <privapp-permissions package="{pkg}">')
+        for p in allow:
+            lines.append(f'        <permission name="{p}"/>')
+        lines.append("    </privapp-permissions>")
+    lines.append("</permissions>")
+    (perm_dir / "privapp-permissions-hyperos-apps.xml").write_text("\n".join(lines) + "\n")
+
+    # 2. default-permissions-hyperos-apps.xml
+    dlines = ['<?xml version="1.0" encoding="utf-8"?>', "<exceptions>"]
+    for app in apps_meta:
+        pkg = app["package"]
+        cat = app["category"]
+        spec = TARGET_SPECS[cat]
+        dlines.append(f'    <exception package="{pkg}">')
+        grants = set()
+        if spec["media_storage"]:
+            grants.update(RUNTIME_MEDIA_PERMS)
+        if spec["location"]:
+            grants.update(RUNTIME_LOCATION_PERMS)
+        grants.add("android.permission.POST_NOTIFICATIONS")
+        for g in sorted(grants):
+            dlines.append(f'        <permission name="{g}" fixed="false"/>')
+        dlines.append("    </exception>")
+    dlines.append("</exceptions>")
+    (def_dir / "default-permissions-hyperos-apps.xml").write_text("\n".join(dlines) + "\n")
+
+    # 3. hiddenapi allowlist
+    slines = ['<?xml version="1.0" encoding="utf-8"?>', "<config>"]
+    for app in apps_meta:
+        slines.append(f'    <hidden-api-whitelisted-app package="{app["package"]}"/>')
+    slines.append("</config>")
+    (sys_dir / "hyperos-apps-hiddenapi-allowlist.xml").write_text("\n".join(slines) + "\n")
+
+
+def build_ksu_module(apps_meta: list, mod_root: Path, staged_apps_dir: Path, staged_etc_dir: Path, extra_libs: list, out_zip: Path):
+    if mod_root.exists():
+        shutil.rmtree(mod_root)
+    mod_root.mkdir(parents=True)
+
+    meta_inf = mod_root / "META-INF/com/google/android"
+    meta_inf.mkdir(parents=True)
+    (meta_inf / "update-binary").write_text(
+        "#!/sbin/sh\n"
+        "#################\n# Initialization\n#################\n"
+        "umask 022\nui_print() { echo \"$1\"; }\n"
+        "OUTFD=$2\nZIPFILE=$3\n"
+        ". /data/adb/magisk/util_functions.sh 2>/dev/null || . /data/adb/ksu/bin/busybox 2>/dev/null || true\n"
+        "exit 0\n"
+    )
+    (meta_inf / "updater-script").write_text("#MAGISK\n")
+
+    pkg_list = ", ".join(app["package"] for app in apps_meta)
+    (mod_root / "module.prop").write_text(
+        "id=mistos_hyperos4_apps\n"
+        "name=HyperOS 4 Apps (Gallery, Weather, File Manager) for MistOS 17\n"
+        "version=v1.0-OS4.0.0.8\n"
+        "versionCode=1\n"
+        "author=Y4shXD\n"
+        f"description=AOSP-ported HyperOS 4 Gallery, Weather & File Manager ({pkg_list}) with full photo/video/file access.\n"
+    )
+
+    # Copy system/priv-app & system/etc
+    shutil.copytree(staged_apps_dir, mod_root / "system/priv-app")
+    shutil.copytree(staged_etc_dir, mod_root / "system/etc")
+
+    # Copy any extracted ROM lib64 dependencies
+    if extra_libs:
+        lib64_dir = mod_root / "system/lib64"
+        lib64_dir.mkdir(parents=True, exist_ok=True)
+        for lp in extra_libs:
+            shutil.copy2(lp, lib64_dir / lp.name)
+
+    media_pkgs = [a["package"] for a in apps_meta if TARGET_SPECS[a["category"]]["media_storage"]]
+    loc_pkgs = [a["package"] for a in apps_meta if TARGET_SPECS[a["category"]]["location"]]
+    all_pkgs = [a["package"] for a in apps_meta]
+
+    (mod_root / "customize.sh").write_text(
+        "#!/system/bin/sh\n"
+        "ui_print \"***********************************************\"\n"
+        "ui_print \" HyperOS 4 Apps (Gallery, Weather, FileManager)\"\n"
+        "ui_print \" Target: MistOS 17 (Android 17 / AOSP)         \"\n"
+        "ui_print \"***********************************************\"\n"
+        "rm -rf /data/system/package_cache/*\n"
+        "set_perm_recursive \"$MODPATH/system\" 0 0 0755 0644\n"
+    )
+
+    (mod_root / "post-fs-data.sh").write_text(
+        "#!/system/bin/sh\n"
+        "MODDIR=${0%/*}\n"
+        "if [ ! -f \"$MODDIR/.cache_cleared\" ]; then\n"
+        "  rm -rf /data/system/package_cache/*\n"
+        "  touch \"$MODDIR/.cache_cleared\"\n"
+        "fi\n"
+    )
+
+    service_lines = [
+        "#!/system/bin/sh",
+        "while [ \"$(getprop sys.boot_completed)\" != \"1\" ]; do sleep 2; done",
+        "sleep 5",
+    ]
+    for pkg in media_pkgs:
+        for p in RUNTIME_MEDIA_PERMS + ["android.permission.POST_NOTIFICATIONS"]:
+            service_lines.append(f"pm grant {pkg} {p} 2>/dev/null || true")
+        service_lines.append(f"cmd appops set {pkg} MANAGE_EXTERNAL_STORAGE allow 2>/dev/null || true")
+        service_lines.append(f"cmd appops set {pkg} MANAGE_MEDIA allow 2>/dev/null || true")
+    for pkg in loc_pkgs:
+        for p in RUNTIME_LOCATION_PERMS + ["android.permission.POST_NOTIFICATIONS"]:
+            service_lines.append(f"pm grant {pkg} {p} 2>/dev/null || true")
+
+    # KernelSU app profile visibility note / automatic unmount disable if ksud supports profile
+    service_lines.append("if command -v ksud >/dev/null 2>&1; then")
+    for pkg in all_pkgs:
+        service_lines.append(f"  ksud profile set-umount {pkg} false 2>/dev/null || true")
+    service_lines.append("fi")
+
+    (mod_root / "service.sh").write_text("\n".join(service_lines) + "\n")
+    for sh in ["customize.sh", "post-fs-data.sh", "service.sh"]:
+        os.chmod(mod_root / sh, 0o755)
+
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    if out_zip.exists():
+        out_zip.unlink()
+    shutil.make_archive(str(out_zip.with_suffix("")), "zip", str(mod_root))
+
+
+def build_mistos_dt_package(apps_meta: list, dt_root: Path, staged_apps_dir: Path, staged_etc_dir: Path, extra_libs: list):
+    if dt_root.exists():
+        shutil.rmtree(dt_root)
+    (dt_root / "configs").mkdir(parents=True)
+    (dt_root / "prebuilts").mkdir(parents=True)
+
+    shutil.copytree(staged_etc_dir / "permissions", dt_root / "configs/permissions")
+    shutil.copytree(staged_etc_dir / "default-permissions", dt_root / "configs/default-permissions")
+    shutil.copytree(staged_etc_dir / "sysconfig", dt_root / "configs/sysconfig")
+
+    bp_blocks = [
+        "// Auto-generated MistOS / AOSP prebuilt definitions for ported HyperOS 4 apps",
+        "soong_namespace {}",
+        "",
+    ]
+    pkg_names = []
+
+    for app in apps_meta:
+        mod_name = app["module_name"]
+        pkg_names.append(mod_name)
+        app_sub = dt_root / "prebuilts" / mod_name
+        shutil.copytree(staged_apps_dir / mod_name, app_sub)
+        apk_filename = app["apk_name"]
+        bp_blocks.extend([
+            "android_app_import {",
+            f'    name: "{mod_name}",',
+            f'    apk: "prebuilts/{mod_name}/{apk_filename}",',
+            '    certificate: "PRESIGNED",',
+            "    privileged: true,",
+            "    product_specific: true,",
+            "    dex_preopt: {",
+            "        enabled: false,",
+            "    },",
+            "}",
+            "",
+        ])
+
+    (dt_root / "Android.bp").write_text("\n".join(bp_blocks))
+
+    mk_lines = [
+        "# Include this file from device/xiaomi/air/device.mk ONLY after testing on device",
+        "LOCAL_PATH := $(call my-dir)",
+        "",
+        "PRODUCT_SOONG_NAMESPACES += \\",
+        "    $(LOCAL_PATH)",
+        "",
+        "PRODUCT_PACKAGES += \\",
+    ]
+    for i, name in enumerate(pkg_names):
+        sep = " \\" if i < len(pkg_names) - 1 else ""
+        mk_lines.append(f"    {name}{sep}")
+
+    mk_lines.extend([
+        "",
+        "PRODUCT_COPY_FILES += \\",
+        "    $(LOCAL_PATH)/configs/permissions/privapp-permissions-hyperos-apps.xml:$(TARGET_COPY_OUT_PRODUCT)/etc/permissions/privapp-permissions-hyperos-apps.xml \\",
+        "    $(LOCAL_PATH)/configs/default-permissions/default-permissions-hyperos-apps.xml:$(TARGET_COPY_OUT_PRODUCT)/etc/default-permissions/default-permissions-hyperos-apps.xml \\",
+        "    $(LOCAL_PATH)/configs/sysconfig/hyperos-apps-hiddenapi-allowlist.xml:$(TARGET_COPY_OUT_PRODUCT)/etc/sysconfig/hyperos-apps-hiddenapi-allowlist.xml",
+    ])
+
+    if extra_libs:
+        lib_dir = dt_root / "prebuilts/lib64"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        for lp in extra_libs:
+            shutil.copy2(lp, lib_dir / lp.name)
+            mk_lines[-1] += " \\"
+            mk_lines.append(f"    $(LOCAL_PATH)/prebuilts/lib64/{lp.name}:$(TARGET_COPY_OUT_PRODUCT)/lib64/{lp.name}")
+
+    (dt_root / "hyperos_apps.mk").write_text("\n".join(mk_lines) + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--rom-tree", required=True, help="Directory with extracted ROM partitions")
+    parser.add_argument("--out-dir", required=True, help="Output directory for audit, KSU module, and MistOS DT addon")
+    args = parser.parse_args()
+
+    rom_tree = Path(args.rom_tree)
+    out_dir = Path(args.out_dir)
+    audit_dir = out_dir / "audit"
+    work_dir = out_dir / "_work"
+    staged_apps = out_dir / "_staged/priv-app"
+    staged_etc = out_dir / "_staged/etc"
+    for d in [audit_dir, work_dir, staged_apps, staged_etc]:
+        d.mkdir(parents=True, exist_ok=True)
+
+    pk8, x509 = ensure_signing_key(work_dir / "keys")
+    # Install base ROM frameworks into apktool so HyperOS resources decode cleanly
+    for fw_cand in [
+        rom_tree / "system/framework/framework-res.apk",
+        rom_tree / "system_ext/framework/framework-ext-res.apk",
+        rom_tree / "product/framework/framework-ext-res.apk",
+        rom_tree / "system/framework/framework-ext-res.apk",
+        rom_tree / "system_ext/priv-app/miui-framework/miui-framework.apk",
+    ]:
+        if fw_cand.is_file():
+            run_cmd(["apktool", "if", str(fw_cand)], check=False)
+
+    rom_lib_map = collect_rom_libs(rom_tree)
+    fw_files, fw_classes = list_rom_framework_jars(rom_tree)
+    apps = find_target_apks(rom_tree)
+
+    report = [
+        "==========================================================",
+        "HyperOS 4 -> MistOS 17 App Porting & Compatibility Audit",
+        "==========================================================",
+        f"ROM Tree: {rom_tree}",
+        f"Found Target APKs: {len(apps)}",
+        "",
+        "--- HyperOS Framework Jars Detected in Base ROM ---",
+    ]
+    for fw in fw_files:
+        report.append(f"  * {fw.relative_to(rom_tree)}")
+
+    if not apps:
+        report.append("\nERROR: No target APKs (Gallery/Weather/FileManager) found!")
+        (audit_dir / "audit_report.txt").write_text("\n".join(report) + "\n")
+        sys.exit(1)
+
+    rom_perm_xmls = collect_rom_privapp_xmls(rom_tree, {a["package"] for a in apps})
+    all_extra_rom_libs = []
+    ported_meta = []
+
+    for app in apps:
+        cat = app["category"]
+        pkg = app["package"]
+        badge = app["badge"]
+        mod_name = app["app_dir"].name
+        spec = TARGET_SPECS[cat]
+
+        report.extend([
+            "",
+            f"==========================================================",
+            f"[{cat.upper()}] {pkg} ({mod_name})",
+            f"==========================================================",
+            f"Source Path  : {app['apk_path'].relative_to(rom_tree)}",
+            f"Size         : {app['apk_path'].stat().st_size / (1024*1024):.2f} MB",
+            f"Version      : {badge['version_name']} ({badge['version_code']})",
+            f"SDK          : min={badge['sdk_version']} target={badge['target_sdk']}",
+            f"Uses-Libs    : {badge['uses_libraries']}",
+        ])
+
+        app_stage_dir = staged_apps / mod_name
+        app_stage_dir.mkdir(parents=True, exist_ok=True)
+        app_lib_out = app_stage_dir / "lib/arm64"
+
+        bundled_so, copied_extra, missing_needed, copied_paths = extract_apk_and_rom_libs(app, rom_lib_map, app_lib_out)
+        all_extra_rom_libs.extend(copied_paths)
+        report.append(f"Native Libs  : {len(bundled_so)} arm64 .so present")
+        if copied_extra:
+            report.append("Extra ROM .so pulled:")
+            for ce in copied_extra:
+                report.append(f"  + {ce}")
+        if missing_needed:
+            report.append("MISSING NEEDED .so:")
+            for mn in missing_needed:
+                report.append(f"  ! {mn}")
+
+        app_work = work_dir / mod_name
+        app_work.mkdir(parents=True, exist_ok=True)
+        signed_apk, patch_info = build_and_sign_apk(
+            app["apk_path"], app_work, pkg, spec["media_storage"], pk8, x509
+        )
+
+        # Save raw decompiled AndroidManifest.xml to audit dir for inspection
+        raw_manifest = app_work / "decomp/AndroidManifest.xml"
+        if raw_manifest.exists():
+            shutil.copy2(raw_manifest, audit_dir / f"{mod_name}_AndroidManifest.xml")
+
+        if signed_apk and signed_apk.exists():
+            shutil.copy2(signed_apk, app_stage_dir / app["apk_path"].name)
+            status = "PATCHED_AND_SIGNED"
+        else:
+            # Keep audit error clearly visible and copy original only as fallback if rebuild failed
+            shutil.copy2(app["apk_path"], app_stage_dir / app["apk_path"].name)
+            status = f"REBUILD_FAILED_FALLBACK ({patch_info.get('error', 'unknown')})"
+
+        report.append(f"Port Status  : {status}")
+        report.append("Manifest Changes:")
+        for ch in patch_info.get("manifest_changes", []):
+            report.append(f"  - {ch}")
+
+        sm = patch_info.get("smali_audit", {})
+        if sm:
+            report.append(f"Smali Classes Defined in APK: {sm.get('defined_count', 0)}")
+            missing_counts = sm.get("external_missing_counts", {})
+            if missing_counts:
+                report.append("External MIUI/Xiaomi/HyperOS Framework References (NOT in APK classes):")
+                for k, cnt in missing_counts.items():
+                    samples = ", ".join(sm["external_missing_packages"].get(k, [])[:4])
+                    report.append(f"  ! {k} ({cnt} refs) e.g. {samples}")
+            else:
+                report.append("External MIUI/Xiaomi Framework References: NONE (fully self-contained!)")
+
+        if rom_perm_xmls.get(pkg):
+            report.append("Stock ROM Permission XML matches:")
+            for xp, _ in rom_perm_xmls[pkg][:5]:
+                report.append(f"  * {xp}")
+
+        ported_meta.append({
+            "category": cat,
+            "package": pkg,
+            "module_name": mod_name,
+            "apk_name": app["apk_path"].name,
+            "declared_perms": patch_info.get("declared_perms", badge["uses_permissions"]),
+            "status": status,
+        })
+
+    all_extra_map = {lp.name: lp for lp in all_extra_rom_libs}
+    all_extra_rom_libs = list(all_extra_map.values())
+    generate_xmls(ported_meta, staged_etc)
+
+    ksu_zip = out_dir / "MistOS-HyperOS4-Apps-KSU-Module.zip"
+    build_ksu_module(ported_meta, work_dir / "ksu_mod", staged_apps, staged_etc, all_extra_rom_libs, ksu_zip)
+
+    dt_dir = out_dir / "mistos_dt/hyperos_apps"
+    build_mistos_dt_package(ported_meta, dt_dir, staged_apps, staged_etc, all_extra_rom_libs)
+    shutil.make_archive(str(out_dir / "MistOS-DT-hyperos_apps"), "gztar", str(out_dir / "mistos_dt"))
+
+    (audit_dir / "audit_report.txt").write_text("\n".join(report) + "\n")
+    print("\n".join(report))
+
+
+if __name__ == "__main__":
+    main()
