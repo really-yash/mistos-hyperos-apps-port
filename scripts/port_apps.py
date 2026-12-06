@@ -573,6 +573,59 @@ def inject_extra_native_libs(apk_file: Path, extra_so_paths: list):
     return injected
 
 
+def patch_smali_compat(decomp_dir: Path):
+    """
+    Patch known AOSP 17 runtime crashes in decompiled smali:
+      1. MiMediaEditor ResGuardResourcesHooker calling missing ResourcesManager.getOrCreateActivityResourcesStructLocked(IBinder)
+      2. MIUIFileExplorer calling MIUI-only miui.intent.action.APP_PERM_EDITOR instead of AOSP storage/app settings
+    """
+    changes = []
+    smali_dirs = [d for d in decomp_dir.iterdir() if d.is_dir() and d.name.startswith("smali")]
+    for sd in smali_dirs:
+        for sf in sd.rglob("*.smali"):
+            try:
+                txt = sf.read_text(errors="ignore")
+            except OSError:
+                continue
+            orig = txt
+
+            if "getOrCreateActivityResourcesStructLocked" in txt:
+                txt = txt.replace(
+                    ".catch Ljava/lang/Exception; {:try_start_0 .. :try_end_0} :catch_0",
+                    ".catch Ljava/lang/Throwable; {:try_start_0 .. :try_end_0} :catch_0",
+                )
+                new_txt, n = re.subn(
+                    r":catch_0\s+move-exception\s+\w+\s+new-instance\s+\w+,\s+Ljava/lang/RuntimeException;\s+invoke-direct\s+\{[^}]+\},\s+Ljava/lang/RuntimeException;-><init>\(Ljava/lang/Throwable;\)V\s+throw\s+\w+",
+                    ":catch_0\n    move-exception p0\n\n    return-void",
+                    txt,
+                )
+                if n > 0:
+                    txt = new_txt
+                    changes.append(f"Patched getOrCreateActivityResourcesStructLocked crash in {sf.relative_to(decomp_dir)}")
+
+            if "miui.intent.action.APP_PERM_EDITOR" in txt:
+                for mname in ("startAppPermsEditor", "startNewAppPermsManager"):
+                    new_txt, n = re.subn(
+                        rf"\.method public static {mname}\(Landroid/content/Context;\)V.*?\.end method",
+                        (
+                            f".method public static {mname}(Landroid/content/Context;)V\n"
+                            "    .locals 0\n\n"
+                            "    invoke-static {p0}, Lmiui/cloud/app/ServiceAdapter;->openAppPermissions(Landroid/content/Context;)V\n\n"
+                            "    return-void\n"
+                            ".end method"
+                        ),
+                        txt,
+                        flags=re.S,
+                    )
+                    if n > 0:
+                        txt = new_txt
+                        changes.append(f"Redirected {mname} to AOSP permissions in {sf.relative_to(decomp_dir)}")
+
+            if txt != orig:
+                sf.write_text(txt)
+    return changes
+
+
 def build_and_sign_apk(apk_path: Path, work_dir: Path, pkg: str, add_media_perms: bool, pk8: Path, x509: Path, shims_dex: Path = None, extra_so_paths: list = None):
     decomp_dir = work_dir / "decomp"
     if decomp_dir.exists():
@@ -587,6 +640,7 @@ def build_and_sign_apk(apk_path: Path, work_dir: Path, pkg: str, add_media_perms
 
     manifest_path = decomp_dir / "AndroidManifest.xml"
     manifest_changes, declared_perms = patch_manifest(manifest_path, pkg, add_media_perms)
+    manifest_changes.extend(patch_smali_compat(decomp_dir))
 
     unsigned_apk = work_dir / f"{apk_path.stem}-unsigned.apk"
     aligned_apk = work_dir / f"{apk_path.stem}-aligned.apk"
@@ -941,13 +995,12 @@ def apk_has_dex(apk_path: Path) -> bool:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--rom-tree", required=True, help="Directory with extracted primary ROM partitions")
+    parser.add_argument("--rom-tree", required=False, help="Directory with extracted primary ROM partitions")
     parser.add_argument("--fallback-tree", required=False, help="Optional fallback ROM tree for missing/DEX-less apps")
+    parser.add_argument("--repack-release-dir", required=False, help="Fast-patch already ported APKs using smali+shim updates without full ROM download")
     parser.add_argument("--out-dir", required=True, help="Output directory for audit, KSU module, and MistOS DT addon")
     args = parser.parse_args()
 
-    rom_tree = Path(args.rom_tree)
-    fb_tree = Path(args.fallback_tree) if args.fallback_tree else None
     out_dir = Path(args.out_dir)
     audit_dir = out_dir / "audit"
     work_dir = out_dir / "_work"
@@ -967,6 +1020,69 @@ def main():
             shims_dex = gen_aosp_shims.compile_shims_dex(work_dir / "shims_build", android_jar, d8_bin)
         except Exception as exc:
             print(f"::warning::Failed to compile AOSP shims dex: {exc}")
+
+    if args.repack_release_dir:
+        rel_dir = Path(args.repack_release_dir)
+        ported_meta = []
+        report = [
+            "==========================================================",
+            "HyperOS -> MistOS 17 Fast Release Repack Audit",
+            "==========================================================",
+        ]
+        for apk_path in sorted(rel_dir.glob("*.apk")):
+            badge = aapt2_badging(apk_path)
+            pkg = badge["package"]
+            cat = ALL_TARGET_PKGS.get(pkg) or ("gallery" if "gallery" in apk_path.name.lower() or "editor" in apk_path.name.lower() else "filemanager")
+            mod_name = apk_path.stem
+            app_work = work_dir / mod_name
+            decomp_dir = app_work / "decomp"
+            if decomp_dir.exists():
+                shutil.rmtree(decomp_dir)
+            run_cmd(["apktool", "d", "-r", "-f", "-o", str(decomp_dir), str(apk_path)])
+            # Strip previously injected shim smali_classes dir if present so fresh shims replace cleanly
+            for sd in sorted(decomp_dir.glob("smali_classes*")):
+                if (sd / "com/xiaomi/mimotion/MimotionUtils.smali").is_file() or (sd / "miui/cloud/app/ServiceAdapter.smali").is_file():
+                    shutil.rmtree(sd)
+            sm_changes = patch_smali_compat(decomp_dir)
+            unsigned_apk = app_work / f"{apk_path.stem}-unsigned.apk"
+            aligned_apk = app_work / f"{apk_path.stem}-aligned.apk"
+            signed_apk = app_work / apk_path.name
+            run_cmd(["apktool", "b", str(decomp_dir), "-o", str(unsigned_apk)])
+            if shims_dex and shims_dex.is_file():
+                inj = inject_shims_dex(unsigned_apk, shims_dex)
+                if inj:
+                    sm_changes.append(f"Injected updated AOSP shims as {inj}")
+            run_cmd(["zipalign", "-f", "-p", "4", str(unsigned_apk), str(aligned_apk)])
+            run_cmd(["apksigner", "sign", "--key", str(pk8), "--cert", str(x509), "--out", str(signed_apk), str(aligned_apk)])
+            run_cmd(["apksigner", "verify", str(signed_apk)])
+            app_stage_dir = staged_apps / mod_name
+            app_stage_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(signed_apk, app_stage_dir / apk_path.name)
+            shutil.copy2(signed_apk, standalone_apks_dir / apk_path.name)
+            report.append(f"[{mod_name}] {pkg} | PATCHED_AND_SIGNED | changes={sm_changes}")
+            ported_meta.append({
+                "category": cat,
+                "package": pkg,
+                "module_name": mod_name,
+                "apk_name": apk_path.name,
+                "declared_perms": badge["uses_permissions"],
+                "status": "PATCHED_AND_SIGNED",
+            })
+        generate_xmls(ported_meta, staged_etc)
+        ksu_zip = out_dir / "MistOS-HyperOS4-Apps-KSU-Module.zip"
+        build_ksu_module(ported_meta, work_dir / "ksu_mod", staged_apps, staged_etc, [], ksu_zip)
+        dt_dir = out_dir / "mistos_dt/hyperos_apps"
+        build_mistos_dt_package(ported_meta, dt_dir, staged_apps, staged_etc, [])
+        shutil.make_archive(str(out_dir / "MistOS-DT-hyperos_apps"), "gztar", str(out_dir / "mistos_dt"))
+        (audit_dir / "audit_report.txt").write_text("\n".join(report) + "\n")
+        print("\n".join(report))
+        return
+
+    if not args.rom_tree:
+        parser.error("--rom-tree is required unless --repack-release-dir is used")
+
+    rom_tree = Path(args.rom_tree)
+    fb_tree = Path(args.fallback_tree) if args.fallback_tree else None
 
     framework_apks, interesting_apks = discover_rom_inventory(rom_tree)
     fw_if_results = install_apktool_frameworks(rom_tree, framework_apks)

@@ -278,9 +278,11 @@ public final class NotificationChannelAdapter {
 }
 """,
     "miui/cloud/app/ServiceAdapter.java": """package miui.cloud.app;
+import android.app.Activity;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.net.Uri;
 public final class ServiceAdapter {
     public static ComponentName startForegroundService(Context ctx, Intent intent) {
         try {
@@ -288,6 +290,22 @@ public final class ServiceAdapter {
         } catch (Throwable t) {
             return null;
         }
+    }
+    public static void openAppPermissions(Context ctx) {
+        if (ctx == null) return;
+        try {
+            Intent i = new Intent("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION",
+                    Uri.parse("package:" + ctx.getPackageName()));
+            if (!(ctx instanceof Activity)) i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(i);
+            return;
+        } catch (Throwable ignored) {}
+        try {
+            Intent i = new Intent("android.settings.APPLICATION_DETAILS_SETTINGS",
+                    Uri.parse("package:" + ctx.getPackageName()));
+            if (!(ctx instanceof Activity)) i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(i);
+        } catch (Throwable ignored) {}
     }
 }
 """,

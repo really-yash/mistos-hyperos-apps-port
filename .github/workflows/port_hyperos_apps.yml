@@ -4,12 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Workflow mode: full (port from ROMs) or inspect_release (fast crash smali check)"
+        description: "Workflow mode: full (port from ROMs), patch_release (fast repack existing release), or inspect_release"
         required: false
         default: "full"
         type: choice
         options:
           - full
+          - patch_release
           - inspect_release
       rom_url:
         description: "Primary HyperOS 4 ROM URL"
@@ -150,6 +151,7 @@ jobs:
           which aria2c payload-dumper-go extract.erofs lpunpack simg2img aapt2 d8 zipalign apksigner apktool readelf javac dexdump
 
       - name: Download & extract ROM partitions
+        if: ${{ inputs.mode == 'full' }}
         env:
           WORKDIR: ${{ steps.prep.outputs.workdir }}
           ROM_URL: ${{ inputs.rom_url }}
@@ -201,7 +203,7 @@ jobs:
           df -h "$WORKDIR"
 
       - name: Download & extract Fallback ROM (only for missing/DEX-less apps)
-        if: ${{ inputs.fallback_rom_url != '' }}
+        if: ${{ inputs.mode == 'full' && inputs.fallback_rom_url != '' }}
         continue-on-error: true
         env:
           WORKDIR: ${{ steps.prep.outputs.workdir }}
@@ -249,15 +251,25 @@ jobs:
 
       - name: Audit, patch & build ported app packages
         env:
+          GH_TOKEN: ${{ github.token }}
           WORKDIR: ${{ steps.prep.outputs.workdir }}
+          MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
-          FB_ARG=()
-          [ -d "$WORKDIR/tree_fb" ] && FB_ARG=(--fallback-tree "$WORKDIR/tree_fb")
-          python3 scripts/port_apps.py \
-            --rom-tree "$WORKDIR/tree" \
-            "${FB_ARG[@]}" \
-            --out-dir "$WORKDIR/out"
+          if [ "$MODE" = "patch_release" ]; then
+            mkdir -p "$WORKDIR/rel_apks"
+            gh release download hyperos4-apps-latest -R "${{ github.repository }}" -p '*.apk' -D "$WORKDIR/rel_apks"
+            python3 scripts/port_apps.py \
+              --repack-release-dir "$WORKDIR/rel_apks" \
+              --out-dir "$WORKDIR/out"
+          else
+            FB_ARG=()
+            [ -d "$WORKDIR/tree_fb" ] && FB_ARG=(--fallback-tree "$WORKDIR/tree_fb")
+            python3 scripts/port_apps.py \
+              --rom-tree "$WORKDIR/tree" \
+              "${FB_ARG[@]}" \
+              --out-dir "$WORKDIR/out"
+          fi
 
       - name: Upload Audit Report
         uses: actions/upload-artifact@v4
