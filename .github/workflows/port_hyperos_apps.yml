@@ -17,6 +17,9 @@ on:
 env:
   CANONICAL_FALLBACK_URL: "https://sourceforge.net/projects/portmods-air/files/HyperOS4/AIR.OS4.0.0.8.XONCNXM.A17PORT.zip/download"
 
+permissions:
+  contents: write
+
 jobs:
   port-apps:
     name: "Audit & Port Gallery / Weather / File Manager"
@@ -224,6 +227,13 @@ jobs:
           path: ${{ steps.prep.outputs.workdir }}/out/audit
           retention-days: 7
 
+      - name: Upload Standalone APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: MistOS-HyperOS4-Standalone-APKs
+          path: ${{ steps.prep.outputs.workdir }}/out/apks/*.apk
+          retention-days: 7
+
       - name: Upload KernelSU / Magisk Test Module
         uses: actions/upload-artifact@v4
         with:
@@ -237,3 +247,39 @@ jobs:
           name: MistOS-DT-HyperOS4-Apps
           path: ${{ steps.prep.outputs.workdir }}/out/MistOS-DT-hyperos_apps.tar.gz
           retention-days: 7
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKDIR: ${{ steps.prep.outputs.workdir }}
+        run: |
+          set -euo pipefail
+          TAG="hyperos4-apps-latest"
+          NOTES=$(cat <<'EOF'
+          Ported HyperOS apps for MistOS 17 (`air`), with AOSP compatibility shims (`classesN.dex`), media/storage permissions, and required native `.so` libraries bundled directly inside each APK.
+
+          ### Direct APK Downloads (No Root Required)
+          - Install `MIUIFileExplorer.apk`, `MIUIGalleryGlobal.apk`, `MiMediaEditor.apk`, and `MIUIWeatherGlobal.apk` normally.
+          - After installing, open **Settings -> Apps -> Special app access** and grant **All files access** (and **Media management apps**, if shown) so Gallery and File Manager can access all photos, videos, and files.
+
+          ### Optional Packages
+          - `MistOS-HyperOS4-Apps-KSU-Module.zip` (for rooted KernelSU/Magisk `priv-app` testing)
+          - `MistOS-DT-hyperos_apps.tar.gz` (for MistOS device tree integration)
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "HyperOS Apps for MistOS 17 (Latest)" --notes "$NOTES"
+            gh release upload "$TAG" --clobber \
+              "$WORKDIR"/out/apks/*.apk \
+              "$WORKDIR"/out/MistOS-HyperOS4-Apps-KSU-Module.zip \
+              "$WORKDIR"/out/MistOS-DT-hyperos_apps.tar.gz \
+              "$WORKDIR"/out/audit/audit_report.txt
+          else
+            gh release create "$TAG" \
+              "$WORKDIR"/out/apks/*.apk \
+              "$WORKDIR"/out/MistOS-HyperOS4-Apps-KSU-Module.zip \
+              "$WORKDIR"/out/MistOS-DT-hyperos_apps.tar.gz \
+              "$WORKDIR"/out/audit/audit_report.txt \
+              --title "HyperOS Apps for MistOS 17 (Latest)" \
+              --notes "$NOTES"
+          fi

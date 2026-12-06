@@ -554,7 +554,26 @@ def inject_shims_dex(apk_file: Path, shims_dex: Path):
     return target_name
 
 
-def build_and_sign_apk(apk_path: Path, work_dir: Path, pkg: str, add_media_perms: bool, pk8: Path, x509: Path, shims_dex: Path = None):
+def inject_extra_native_libs(apk_file: Path, extra_so_paths: list):
+    if not extra_so_paths:
+        return []
+    injected = []
+    with zipfile.ZipFile(apk_file, "r") as zf:
+        existing = set(zf.namelist())
+    with zipfile.ZipFile(apk_file, "a") as zf:
+        for lp in extra_so_paths:
+            if not lp or not Path(lp).is_file():
+                continue
+            target_name = f"lib/arm64-v8a/{Path(lp).name}"
+            if target_name in existing:
+                continue
+            zf.write(lp, target_name, compress_type=zipfile.ZIP_STORED)
+            existing.add(target_name)
+            injected.append(target_name)
+    return injected
+
+
+def build_and_sign_apk(apk_path: Path, work_dir: Path, pkg: str, add_media_perms: bool, pk8: Path, x509: Path, shims_dex: Path = None, extra_so_paths: list = None):
     decomp_dir = work_dir / "decomp"
     if decomp_dir.exists():
         shutil.rmtree(decomp_dir)
@@ -588,6 +607,9 @@ def build_and_sign_apk(apk_path: Path, work_dir: Path, pkg: str, add_media_perms
         injected_dex = inject_shims_dex(unsigned_apk, shims_dex)
         if injected_dex:
             manifest_changes.append(f"Injected AOSP compatibility shims as {injected_dex}")
+
+    for lib_entry in inject_extra_native_libs(unsigned_apk, extra_so_paths):
+        manifest_changes.append(f"Bundled native lib inside APK: {lib_entry}")
 
     run_cmd(["zipalign", "-f", "-p", "4", str(unsigned_apk), str(aligned_apk)])
     run_cmd([
@@ -931,7 +953,8 @@ def main():
     work_dir = out_dir / "_work"
     staged_apps = out_dir / "_staged/priv-app"
     staged_etc = out_dir / "_staged/etc"
-    for d in [audit_dir, work_dir, staged_apps, staged_etc]:
+    standalone_apks_dir = out_dir / "apks"
+    for d in [audit_dir, work_dir, staged_apps, staged_etc, standalone_apks_dir]:
         d.mkdir(parents=True, exist_ok=True)
 
     pk8, x509 = ensure_signing_key(work_dir / "keys")
@@ -1127,7 +1150,7 @@ def main():
         app_work = work_dir / mod_name
         app_work.mkdir(parents=True, exist_ok=True)
         signed_apk, patch_info = build_and_sign_apk(
-            app["apk_path"], app_work, pkg, spec["media_storage"], pk8, x509, shims_dex=shims_dex
+            app["apk_path"], app_work, pkg, spec["media_storage"], pk8, x509, shims_dex=shims_dex, extra_so_paths=copied_paths
         )
 
         # Save raw decompiled AndroidManifest.xml to audit dir for inspection
@@ -1137,10 +1160,12 @@ def main():
 
         if signed_apk and signed_apk.exists():
             shutil.copy2(signed_apk, app_stage_dir / app["apk_path"].name)
+            shutil.copy2(signed_apk, standalone_apks_dir / app["apk_path"].name)
             status = "PATCHED_AND_SIGNED"
         else:
             # Keep audit error clearly visible and copy original only as fallback if rebuild failed
             shutil.copy2(app["apk_path"], app_stage_dir / app["apk_path"].name)
+            shutil.copy2(app["apk_path"], standalone_apks_dir / app["apk_path"].name)
             status = f"REBUILD_FAILED_FALLBACK ({patch_info.get('error', 'unknown')})"
 
         report.append(f"Port Status  : {status}")

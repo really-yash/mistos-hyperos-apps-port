@@ -111,6 +111,9 @@ public class ServiceQualityEvent {
     }
 }
 """,
+    "com/xiaomi/settingsdk/backup/ICloudBackup.java": """package com.xiaomi.settingsdk.backup;
+public interface ICloudBackup {}
+""",
     "com/xiaomi/settingsdk/backup/CloudBackupServiceBase.java": """package com.xiaomi.settingsdk.backup;
 import android.app.IntentService;
 import android.content.Intent;
