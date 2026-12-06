@@ -387,6 +387,10 @@ public class CategoryImpl {
     public static class CategoryState {}
 }
 """,
+    "com/xiaomi/pendant/PendantGroup.java": """package com.xiaomi.pendant;
+public class PendantGroup {
+}
+""",
 }
 
 SYNC_PROVIDERS = [

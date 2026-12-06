@@ -29,7 +29,7 @@ TARGET_SPECS = {
         "location": False,
     },
     "weather": {
-        "packages": ["com.miui.weather2"],
+        "packages": ["com.miui.weather2", "com.miui.weather"],
         "dir_hints": ["weather", "miuiweather"],
         "media_storage": False,
         "location": True,
@@ -878,13 +878,23 @@ def build_mistos_dt_package(apps_meta: list, dt_root: Path, staged_apps_dir: Pat
     (dt_root / "hyperos_apps.mk").write_text("\n".join(mk_lines) + "\n")
 
 
+def apk_has_dex(apk_path: Path) -> bool:
+    try:
+        with zipfile.ZipFile(apk_path) as zf:
+            return any(n.endswith(".dex") for n in zf.namelist())
+    except Exception:
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--rom-tree", required=True, help="Directory with extracted ROM partitions")
+    parser.add_argument("--rom-tree", required=True, help="Directory with extracted primary ROM partitions")
+    parser.add_argument("--fallback-tree", required=False, help="Optional fallback ROM tree for missing/DEX-less apps")
     parser.add_argument("--out-dir", required=True, help="Output directory for audit, KSU module, and MistOS DT addon")
     args = parser.parse_args()
 
     rom_tree = Path(args.rom_tree)
+    fb_tree = Path(args.fallback_tree) if args.fallback_tree else None
     out_dir = Path(args.out_dir)
     audit_dir = out_dir / "audit"
     work_dir = out_dir / "_work"
@@ -909,16 +919,63 @@ def main():
 
     rom_lib_map = collect_rom_libs(rom_tree)
     fw_files, fw_classes = list_rom_framework_jars(rom_tree)
-    apps = find_target_apks(rom_tree)
+    primary_apps = find_target_apks(rom_tree)
+
+    selected_apps = []
+    skipped_notes = []
+    selected_pkgs = set()
+    for a in primary_apps:
+        a["source_tree"] = rom_tree
+        a["source_lib_map"] = rom_lib_map
+        a["source_tag"] = "PRIMARY_ROM"
+        if apk_has_dex(a["apk_path"]):
+            selected_apps.append(a)
+            selected_pkgs.add(a["package"].lower())
+        else:
+            skipped_notes.append(
+                f"SKIPPED from primary ({a['package']} @ {a['apk_path'].relative_to(rom_tree)}): APK has 0 .dex files (hasCode=false)"
+            )
+
+    if fb_tree and fb_tree.is_dir():
+        needed_missing = (
+            ("com.miui.gallery" not in selected_pkgs)
+            or ("com.miui.weather2" not in selected_pkgs and "com.miui.weather" not in selected_pkgs)
+            or ("com.android.fileexplorer" not in selected_pkgs and "com.mi.android.globalfileexplorer" not in selected_pkgs)
+        )
+        if needed_missing:
+            fb_fw_apks, fb_interesting = discover_rom_inventory(fb_tree)
+            install_apktool_frameworks(fb_tree, fb_fw_apks)
+            fb_lib_map = collect_rom_libs(fb_tree)
+            fb_apps = find_target_apks(fb_tree)
+            for a in fb_apps:
+                pkg_l = a["package"].lower()
+                if pkg_l in selected_pkgs:
+                    continue
+                if not apk_has_dex(a["apk_path"]):
+                    continue
+                # Avoid pulling duplicate FileManager/Gallery if same category already covered cleanly
+                if a["category"] == "filemanager" and any(x["category"] == "filemanager" for x in selected_apps):
+                    continue
+                a["source_tree"] = fb_tree
+                a["source_lib_map"] = fb_lib_map
+                a["source_tag"] = "FALLBACK_ROM"
+                selected_apps.append(a)
+                selected_pkgs.add(pkg_l)
+
+    apps = selected_apps
 
     report = [
         "==========================================================",
-        "HyperOS 4 -> MistOS 17 App Porting & Compatibility Audit",
+        "HyperOS -> MistOS 17 App Porting & Compatibility Audit",
         "==========================================================",
-        f"ROM Tree: {rom_tree}",
-        f"Found Target APKs: {len(apps)}",
+        f"Primary ROM Tree : {rom_tree}",
+        f"Fallback ROM Tree: {fb_tree if fb_tree else 'none'}",
+        f"Selected APKs    : {len(apps)}",
         "",
-        "--- Apktool Framework Registration ---",
+        "--- Primary Skipped Notes ---",
+        *([f"  ! {s}" for s in skipped_notes] or ["  (none)"]),
+        "",
+        "--- Apktool Framework Registration (Primary) ---",
     ]
     for r in fw_if_results:
         report.append(f"  * {r}")
@@ -980,12 +1037,15 @@ def main():
         mod_name = app["app_dir"].name
         spec = TARGET_SPECS[cat]
 
+        app_tree = app["source_tree"]
+        app_lib_map = app["source_lib_map"]
+
         report.extend([
             "",
             f"==========================================================",
-            f"[{cat.upper()}] {pkg} ({mod_name})",
+            f"[{cat.upper()}] {pkg} ({mod_name}) [{app['source_tag']}]",
             f"==========================================================",
-            f"Source Path  : {app['apk_path'].relative_to(rom_tree)}",
+            f"Source Path  : {app['apk_path'].relative_to(app_tree)}",
             f"Size         : {app['apk_path'].stat().st_size / (1024*1024):.2f} MB",
             f"Version      : {badge['version_name']} ({badge['version_code']})",
             f"SDK          : min={badge['sdk_version']} target={badge['target_sdk']}",
@@ -1008,7 +1068,7 @@ def main():
                 sample_entries = [n for n in znames if n.startswith("assets/") or n.startswith("lib/")][:25]
                 report.append(f"APK Sample assets/lib: {sample_entries}")
 
-        bundled_so, copied_extra, missing_needed, copied_paths = extract_apk_and_rom_libs(app, rom_lib_map, app_lib_out)
+        bundled_so, copied_extra, missing_needed, copied_paths = extract_apk_and_rom_libs(app, app_lib_map, app_lib_out)
         all_extra_rom_libs.extend(copied_paths)
         report.append(f"Native Libs  : {len(bundled_so)} arm64 .so present")
         if copied_extra:

@@ -4,9 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       rom_url:
-        description: "HyperOS 4 ROM URL"
+        description: "Primary HyperOS 4 ROM URL"
         required: true
         default: "https://twds.dl.sourceforge.net/project/portmods-air/HyperOS4/AIR.OS4.0.0.8.XONCNXM.A17PORT.zip?viasf=1&fid=34eaf3926a6535cb&e=1796633841&st=LyrvgK-zNMAiI2wPDvHsYQ"
+        type: string
+      fallback_rom_url:
+        description: "Fallback Xiaomi air ROM URL for any apps omitted or DEX-less (e.g. Weather / DEX Gallery)"
+        required: false
+        default: "https://downloads.sourceforge.net/project/miui-greeshan-repack/HyperOS2/Redmi-13C-air/greeshan.by_Redmi13C_5G_air_OS2.0.208.0.VGQINXM_15.0_99c03.zip"
         type: string
 
 env:
@@ -149,13 +154,59 @@ jobs:
           ls -la "$WORKDIR/tree"
           df -h "$WORKDIR"
 
+      - name: Download & extract Fallback ROM (only for missing/DEX-less apps)
+        if: ${{ inputs.fallback_rom_url != '' }}
+        env:
+          WORKDIR: ${{ steps.prep.outputs.workdir }}
+          FB_URL: ${{ inputs.fallback_rom_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORKDIR"/{dl_fb,imgs_fb,tree_fb}
+          ./scripts/download_fast.sh \
+            "$FB_URL" \
+            "$WORKDIR/dl_fb" \
+            "fallback_rom.zip"
+
+          ./scripts/extract_rom.sh \
+            "$WORKDIR/dl_fb/fallback_rom.zip" \
+            "$WORKDIR/imgs_fb" \
+            "product,system,system_ext,mi_ext"
+
+          rm -rf "$WORKDIR/dl_fb"
+          for part in product system system_ext mi_ext; do
+            IMG="$WORKDIR/imgs_fb/${part}.img"
+            [ -f "$IMG" ] || continue
+            FS=$(python3 -c 'import struct, sys; f=open(sys.argv[1],"rb"); f.seek(1024); e=struct.unpack("<I",f.read(4))[0]; f.seek(1080); x=struct.unpack("<H",f.read(2))[0]; print("erofs" if e==0xE0F5E1E2 else ("ext4" if x==0xEF53 else "unknown"))' "$IMG")
+            echo ">>> Extracting fallback ${part}.img ($FS)..."
+            if [ "$FS" = "erofs" ]; then
+              extract.erofs -i "$IMG" -x -s -T"$(nproc)" -o "$WORKDIR/tree_fb"
+            else
+              OUT="$WORKDIR/tree_fb/${part}"
+              mkdir -p "$OUT" "$WORKDIR/mnt_fb_${part}"
+              sudo mount -o ro,loop "$IMG" "$WORKDIR/mnt_fb_${part}"
+              sudo cp -a "$WORKDIR/mnt_fb_${part}/." "$OUT/"
+              sudo umount "$WORKDIR/mnt_fb_${part}"
+              sudo chown -R "$(id -u):$(id -g)" "$OUT"
+            fi
+            rm -f "$IMG"
+          done
+          if [ -d "$WORKDIR/tree_fb/system/system/framework" ]; then
+            shopt -s dotglob
+            mv -n "$WORKDIR/tree_fb/system/system/"* "$WORKDIR/tree_fb/system/" || true
+          fi
+          ls -la "$WORKDIR/tree_fb"
+          df -h "$WORKDIR"
+
       - name: Audit, patch & build ported app packages
         env:
           WORKDIR: ${{ steps.prep.outputs.workdir }}
         run: |
           set -euo pipefail
+          FB_ARG=()
+          [ -d "$WORKDIR/tree_fb" ] && FB_ARG=(--fallback-tree "$WORKDIR/tree_fb")
           python3 scripts/port_apps.py \
             --rom-tree "$WORKDIR/tree" \
+            "${FB_ARG[@]}" \
             --out-dir "$WORKDIR/out"
 
       - name: Upload Audit Report
