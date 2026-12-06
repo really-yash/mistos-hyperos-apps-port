@@ -502,7 +502,38 @@ def ensure_signing_key(key_dir: Path):
     return pk8, x509
 
 
-def build_and_sign_apk(apk_path: Path, work_dir: Path, pkg: str, add_media_perms: bool, pk8: Path, x509: Path):
+def find_sdk_tools():
+    sdk_root = Path("/usr/local/lib/android/sdk")
+    android_jar = None
+    if (sdk_root / "platforms").is_dir():
+        jars = sorted((sdk_root / "platforms").glob("android-*/android.jar"))
+        if jars:
+            android_jar = jars[-1]
+    d8_bin = shutil.which("d8")
+    if not d8_bin and (sdk_root / "build-tools").is_dir():
+        d8s = sorted((sdk_root / "build-tools").glob("*/d8"))
+        if d8s:
+            d8_bin = str(d8s[-1])
+    return android_jar, Path(d8_bin) if d8_bin else None
+
+
+def inject_shims_dex(apk_file: Path, shims_dex: Path):
+    with zipfile.ZipFile(apk_file, "r") as zf:
+        dex_nums = []
+        for n in zf.namelist():
+            m = re.fullmatch(r"classes(\d*)\.dex", n)
+            if m:
+                dex_nums.append(int(m.group(1) or "1"))
+    if not dex_nums:
+        return None  # APK has hasCode=false / no dex files
+    next_idx = max(dex_nums) + 1
+    target_name = f"classes{next_idx}.dex"
+    with zipfile.ZipFile(apk_file, "a") as zf:
+        zf.write(shims_dex, target_name, compress_type=zipfile.ZIP_STORED)
+    return target_name
+
+
+def build_and_sign_apk(apk_path: Path, work_dir: Path, pkg: str, add_media_perms: bool, pk8: Path, x509: Path, shims_dex: Path = None):
     decomp_dir = work_dir / "decomp"
     if decomp_dir.exists():
         shutil.rmtree(decomp_dir)
@@ -530,6 +561,12 @@ def build_and_sign_apk(apk_path: Path, work_dir: Path, pkg: str, add_media_perms
             "manifest_changes": manifest_changes,
             "declared_perms": declared_perms,
         }
+
+    injected_dex = None
+    if shims_dex and shims_dex.is_file() and smali_audit.get("external_missing_counts"):
+        injected_dex = inject_shims_dex(unsigned_apk, shims_dex)
+        if injected_dex:
+            manifest_changes.append(f"Injected AOSP compatibility shims as {injected_dex}")
 
     run_cmd(["zipalign", "-f", "-p", "4", str(unsigned_apk), str(aligned_apk)])
     run_cmd([
@@ -857,6 +894,16 @@ def main():
         d.mkdir(parents=True, exist_ok=True)
 
     pk8, x509 = ensure_signing_key(work_dir / "keys")
+    shims_dex = None
+    android_jar, d8_bin = find_sdk_tools()
+    if android_jar and d8_bin:
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import gen_aosp_shims
+            shims_dex = gen_aosp_shims.compile_shims_dex(work_dir / "shims_build", android_jar, d8_bin)
+        except Exception as exc:
+            print(f"::warning::Failed to compile AOSP shims dex: {exc}")
+
     framework_apks, interesting_apks = discover_rom_inventory(rom_tree)
     fw_if_results = install_apktool_frameworks(rom_tree, framework_apks)
 
@@ -904,6 +951,24 @@ def main():
         if "permissions" in str(xp) and any(k in xp.name.lower() for k in ["rust", "micloud", "miui", "xiaomi"]):
             shared_xml_dump.append(f"=== {xp.relative_to(rom_tree)} ===\n{xp.read_text(errors='ignore')[:2000]}\n")
     (audit_dir / "shared_lib_xmls.txt").write_text("\n".join(shared_xml_dump))
+
+    # Inspect hyperos.rustruntime.jar + rust libs so we know if MIUIGallery hasCode=false runs on AOSP
+    rust_audit = []
+    rust_jar = rom_tree / "system_ext/framework/hyperos.rustruntime.jar"
+    if rust_jar.is_file():
+        rust_audit.append(f"Found {rust_jar.relative_to(rom_tree)} ({rust_jar.stat().st_size} bytes)")
+        with zipfile.ZipFile(rust_jar) as zf:
+            rust_audit.append(f"Entries: {zf.namelist()}")
+        dx = run_cmd(["dexdump", "-f", str(rust_jar)], check=False)
+        classes = [l.strip() for l in (dx.stdout or "").splitlines() if "Class descriptor" in l]
+        rust_audit.append(f"Total dex classes in hyperos.rustruntime.jar: {len(classes)}")
+        rust_audit.extend(classes[:60])
+        gal_cls = [c for c in classes if "gallery" in c.lower()]
+        rust_audit.append(f"Gallery classes in rustruntime.jar: {gal_cls}")
+    for p in sorted(rom_tree.rglob("*rust*")):
+        if p.is_file():
+            rust_audit.append(f"ROM rust file: {p.relative_to(rom_tree)} ({p.stat().st_size} bytes)")
+    (audit_dir / "rustruntime_audit.txt").write_text("\n".join(rust_audit) + "\n")
 
     all_extra_rom_libs = []
     ported_meta = []
@@ -958,7 +1023,7 @@ def main():
         app_work = work_dir / mod_name
         app_work.mkdir(parents=True, exist_ok=True)
         signed_apk, patch_info = build_and_sign_apk(
-            app["apk_path"], app_work, pkg, spec["media_storage"], pk8, x509
+            app["apk_path"], app_work, pkg, spec["media_storage"], pk8, x509, shims_dex=shims_dex
         )
 
         # Save raw decompiled AndroidManifest.xml to audit dir for inspection

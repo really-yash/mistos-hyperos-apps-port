@@ -30,13 +30,12 @@ jobs:
           set -euo pipefail
           chmod +x scripts/*.sh scripts/*.py
 
-          # Keep preinstalled Android SDK build-tools (aapt2, zipalign, apksigner), free unused heavy toolchains
+          # Keep preinstalled Android SDK build-tools & platforms (aapt2, d8, zipalign, apksigner, android.jar)
           sudo rm -rf \
             /usr/share/dotnet \
             /opt/ghc \
             /usr/local/lib/android/sdk/ndk \
             /usr/local/lib/android/sdk/cmake \
-            /usr/local/lib/android/sdk/platforms \
             /opt/hostedtoolcache/CodeQL \
             /usr/share/swift \
             /usr/local/share/boost || true
@@ -58,7 +57,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends -qq \
             aria2 curl jq unzip p7zip-full pigz zstd lz4 brotli xxd attr \
             e2fsprogs android-sdk-libsparse-utils python3 ca-certificates \
-            binutils openssl openjdk-21-jre-headless
+            binutils openssl openjdk-21-jdk-headless dexdump
 
           # Expose latest preinstalled Android build-tools (fallback to apt if absent)
           BT_DIR=$(ls -d /usr/local/lib/android/sdk/build-tools/* 2>/dev/null | sort -V | tail -n1 || true)
@@ -100,7 +99,7 @@ jobs:
           wait
           rm -rf "$TDIR"
 
-          which aria2c payload-dumper-go extract.erofs lpunpack simg2img aapt2 zipalign apksigner apktool readelf
+          which aria2c payload-dumper-go extract.erofs lpunpack simg2img aapt2 d8 zipalign apksigner apktool readelf javac dexdump
 
       - name: Download & extract ROM partitions
         env:
