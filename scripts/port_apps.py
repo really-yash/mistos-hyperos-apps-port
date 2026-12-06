@@ -384,6 +384,7 @@ def scan_smali_dependencies(decomp_dir: Path):
     defined_classes = set()
     ref_prefixes = ("Lmiui/", "Lmiuix/", "Lcom/miui/", "Landroid/os/Miui", "Landroid/provider/Miui", "Lcom/xiaomi/")
     referenced = {}
+    exact_calls = set()
 
     smali_dirs = [d for d in decomp_dir.iterdir() if d.is_dir() and d.name.startswith("smali")]
     for sd in smali_dirs:
@@ -392,6 +393,7 @@ def scan_smali_dependencies(decomp_dir: Path):
             defined_classes.add(f"L{rel};")
 
     cls_re = re.compile(r"(L(?:miui|miuix|com/miui|com/xiaomi|android/os/Miui|android/provider/Miui)[^;\s\)]+;)")
+    mem_re = re.compile(r"(L(?:miui|miuix|com/miui|com/xiaomi|android/os/Miui|android/provider/Miui)[^;\s\)]+;->[^\s]+)")
     for sd in smali_dirs:
         for sf in sd.rglob("*.smali"):
             try:
@@ -402,11 +404,16 @@ def scan_smali_dependencies(decomp_dir: Path):
                 if m not in defined_classes and m.startswith(ref_prefixes):
                     pkg_key = "/".join(m.split("/")[:3])
                     referenced.setdefault(pkg_key, set()).add(m)
+            for mc in mem_re.findall(txt):
+                cls_part = mc.split("->", 1)[0]
+                if cls_part not in defined_classes:
+                    exact_calls.add(mc)
 
     return {
         "defined_count": len(defined_classes),
         "external_missing_packages": {k: sorted(v)[:10] for k, v in sorted(referenced.items())},
         "external_missing_counts": {k: len(v) for k, v in sorted(referenced.items())},
+        "exact_external_calls": sorted(exact_calls),
     }
 
 
@@ -881,6 +888,23 @@ def main():
         sys.exit(1)
 
     rom_perm_xmls = collect_rom_privapp_xmls(rom_tree, {a["package"] for a in apps})
+    # Dump full app folder inventory + shared-library permission XMLs for rustruntime & micloud-sdk
+    all_app_dirs = []
+    for part in ["product", "product/pangu/system", "system_ext", "system", "mi_ext"]:
+        for sub in ["app", "priv-app", "data-app"]:
+            d = rom_tree / part / sub
+            if d.is_dir():
+                for x in sorted(d.iterdir()):
+                    if x.is_dir():
+                        all_app_dirs.append(f"{part}/{sub}/{x.name}")
+    (audit_dir / "all_rom_apps.txt").write_text("\n".join(all_app_dirs) + "\n")
+
+    shared_xml_dump = []
+    for xp in sorted(rom_tree.rglob("*.xml")):
+        if "permissions" in str(xp) and any(k in xp.name.lower() for k in ["rust", "micloud", "miui", "xiaomi"]):
+            shared_xml_dump.append(f"=== {xp.relative_to(rom_tree)} ===\n{xp.read_text(errors='ignore')[:2000]}\n")
+    (audit_dir / "shared_lib_xmls.txt").write_text("\n".join(shared_xml_dump))
+
     all_extra_rom_libs = []
     ported_meta = []
 
@@ -906,6 +930,18 @@ def main():
         app_stage_dir = staged_apps / mod_name
         app_stage_dir.mkdir(parents=True, exist_ok=True)
         app_lib_out = app_stage_dir / "lib/arm64"
+
+        # Log full directory contents and top zip entries (check for oat/vdex or compressed assets)
+        dir_files = [str(p.relative_to(app["app_dir"])) for p in sorted(app["app_dir"].rglob("*")) if p.is_file()]
+        report.append(f"App Dir Files: {dir_files[:20]}")
+        with zipfile.ZipFile(app["apk_path"]) as zf:
+            znames = zf.namelist()
+            dex_entries = [n for n in znames if n.endswith(".dex")]
+            rust_entries = [n for n in znames if "rust" in n.lower() or n.endswith(".so")]
+            report.append(f"APK DEX files: {dex_entries} | total zip entries={len(znames)}")
+            if not dex_entries:
+                sample_entries = [n for n in znames if n.startswith("assets/") or n.startswith("lib/")][:25]
+                report.append(f"APK Sample assets/lib: {sample_entries}")
 
         bundled_so, copied_extra, missing_needed, copied_paths = extract_apk_and_rom_libs(app, rom_lib_map, app_lib_out)
         all_extra_rom_libs.extend(copied_paths)
@@ -945,6 +981,8 @@ def main():
 
         sm = patch_info.get("smali_audit", {})
         if sm:
+            if sm.get("exact_external_calls"):
+                (audit_dir / f"{mod_name}_external_calls.txt").write_text("\n".join(sm["exact_external_calls"]) + "\n")
             report.append(f"Smali Classes Defined in APK: {sm.get('defined_count', 0)}")
             missing_counts = sm.get("external_missing_counts", {})
             if missing_counts:
