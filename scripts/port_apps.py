@@ -191,16 +191,37 @@ def readelf_needed(so_path: Path):
 
 
 def collect_rom_libs(rom_tree: Path):
-    """Map .so basename -> list of Paths in extracted ROM partitions."""
+    """Map .so basename -> list of Paths or (apk_path, entry_name) tuples in extracted ROM partitions."""
     lib_map = {}
     for part in ["product", "product/pangu/system", "product/pangu", "system_ext", "system", "mi_ext", "vendor"]:
+        part_dir = rom_tree / part
+        if not part_dir.is_dir():
+            continue
         for libdir_name in ["lib64", "lib"]:
-            d = rom_tree / part / libdir_name
+            d = part_dir / libdir_name
             if not d.is_dir():
                 continue
             for p in d.rglob("*.so"):
                 if p.is_file():
                     lib_map.setdefault(p.name, []).append(p)
+        for sub in ["priv-app", "app"]:
+            sdir = part_dir / sub
+            if not sdir.is_dir():
+                continue
+            for p in sdir.rglob("*.so"):
+                if p.is_file():
+                    lib_map.setdefault(p.name, []).append(p)
+    # Also index arm64 .so libraries inside ROM APKs as a last-resort source (e.g. libmialgo_utils.so)
+    for apk_path in sorted(rom_tree.rglob("*.apk")):
+        if "overlay" in str(apk_path).lower():
+            continue
+        try:
+            with zipfile.ZipFile(apk_path) as zf:
+                for name in zf.namelist():
+                    if name.startswith("lib/arm64-v8a/") and name.endswith(".so"):
+                        lib_map.setdefault(os.path.basename(name), []).append((apk_path, name))
+        except Exception:
+            continue
     return lib_map
 
 
@@ -642,12 +663,22 @@ def extract_apk_and_rom_libs(app_info, rom_lib_map: dict, out_lib_dir: Path):
             )
             if dep in rom_lib_map:
                 if is_xiaomi_or_private:
-                    # Prefer 64-bit path
-                    src_cand = sorted(rom_lib_map[dep], key=lambda x: ("lib64" not in str(x), str(x)))[0]
+                    # Prefer 64-bit on-disk partition libs before APK-internal copies
+                    def _lib_rank(cand):
+                        s = f"{cand[0]}:{cand[1]}" if isinstance(cand, tuple) else str(cand)
+                        is_arm64 = ("lib64" in s) or ("arm64" in s)
+                        return (not is_arm64, isinstance(cand, tuple), s)
+                    src_cand = sorted(rom_lib_map[dep], key=_lib_rank)[0]
                     dest = out_lib_dir / dep
                     if not dest.exists():
-                        shutil.copy2(src_cand, dest)
-                        copied_extra.append(f"{dep} <- {src_cand}")
+                        if isinstance(src_cand, tuple):
+                            apk_src, zentry = src_cand
+                            with zipfile.ZipFile(apk_src) as zf, zf.open(zentry) as zf_in, open(dest, "wb") as fout:
+                                shutil.copyfileobj(zf_in, fout)
+                            copied_extra.append(f"{dep} <- {apk_src}!{zentry}")
+                        else:
+                            shutil.copy2(src_cand, dest)
+                            copied_extra.append(f"{dep} <- {src_cand}")
                         bundled_so.add(dep)
                         queue.append(dest)
             else:
@@ -936,6 +967,7 @@ def main():
                 f"SKIPPED from primary ({a['package']} @ {a['apk_path'].relative_to(rom_tree)}): APK has 0 .dex files (hasCode=false)"
             )
 
+    cross_lib_map = dict(rom_lib_map)
     if fb_tree and fb_tree.is_dir():
         needed_missing = (
             ("com.miui.gallery" not in selected_pkgs)
@@ -946,6 +978,8 @@ def main():
             fb_fw_apks, fb_interesting = discover_rom_inventory(fb_tree)
             install_apktool_frameworks(fb_tree, fb_fw_apks)
             fb_lib_map = collect_rom_libs(fb_tree)
+            for k, v in fb_lib_map.items():
+                cross_lib_map.setdefault(k, []).extend(v)
             fb_apps = find_target_apks(fb_tree)
             for a in fb_apps:
                 pkg_l = a["package"].lower()
@@ -956,11 +990,21 @@ def main():
                 # Avoid pulling duplicate FileManager/Gallery if same category already covered cleanly
                 if a["category"] == "filemanager" and any(x["category"] == "filemanager" for x in selected_apps):
                     continue
+                # Prefer app's own ROM libs first, then fall back to primary ROM libs
+                merged = {}
+                for k, v in fb_lib_map.items():
+                    merged[k] = list(v)
+                for k, v in rom_lib_map.items():
+                    merged.setdefault(k, []).extend(v)
                 a["source_tree"] = fb_tree
-                a["source_lib_map"] = fb_lib_map
+                a["source_lib_map"] = merged
                 a["source_tag"] = "FALLBACK_ROM"
                 selected_apps.append(a)
                 selected_pkgs.add(pkg_l)
+
+    for a in selected_apps:
+        if a["source_tag"] == "PRIMARY_ROM":
+            a["source_lib_map"] = cross_lib_map
 
     apps = selected_apps
 

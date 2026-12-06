@@ -121,12 +121,12 @@ jobs:
           ./scripts/extract_rom.sh \
             "$WORKDIR/dl/hyperos_rom.zip" \
             "$WORKDIR/imgs" \
-            "product,system,system_ext,mi_ext"
+            "product,system,system_ext,mi_ext,vendor"
 
           rm -rf "$WORKDIR/dl"
           ls -lh "$WORKDIR/imgs"
 
-          for part in product system system_ext mi_ext; do
+          for part in product system system_ext mi_ext vendor; do
             IMG="$WORKDIR/imgs/${part}.img"
             [ -f "$IMG" ] || continue
             FS=$(python3 -c 'import struct, sys; f=open(sys.argv[1],"rb"); f.seek(1024); e=struct.unpack("<I",f.read(4))[0]; f.seek(1080); x=struct.unpack("<H",f.read(2))[0]; print("erofs" if e==0xE0F5E1E2 else ("ext4" if x==0xEF53 else "unknown"))' "$IMG")
@@ -142,6 +142,9 @@ jobs:
               sudo chown -R "$(id -u):$(id -g)" "$OUT"
             fi
             rm -f "$IMG"
+            if [ "$part" = "vendor" ] && [ -d "$WORKDIR/tree/vendor" ]; then
+              find "$WORKDIR/tree/vendor" -mindepth 1 -maxdepth 1 ! -name 'lib*' -exec rm -rf {} + || true
+            fi
           done
 
           # Flatten SAR system/system if present
@@ -171,10 +174,10 @@ jobs:
           ./scripts/extract_rom.sh \
             "$WORKDIR/dl_fb/fallback_rom.zip" \
             "$WORKDIR/imgs_fb" \
-            "product,system,system_ext,mi_ext"
+            "product,system,system_ext,mi_ext,vendor"
 
           rm -rf "$WORKDIR/dl_fb"
-          for part in product system system_ext mi_ext; do
+          for part in product system system_ext mi_ext vendor; do
             IMG="$WORKDIR/imgs_fb/${part}.img"
             [ -f "$IMG" ] || continue
             FS=$(python3 -c 'import struct, sys; f=open(sys.argv[1],"rb"); f.seek(1024); e=struct.unpack("<I",f.read(4))[0]; f.seek(1080); x=struct.unpack("<H",f.read(2))[0]; print("erofs" if e==0xE0F5E1E2 else ("ext4" if x==0xEF53 else "unknown"))' "$IMG")
@@ -190,6 +193,9 @@ jobs:
               sudo chown -R "$(id -u):$(id -g)" "$OUT"
             fi
             rm -f "$IMG"
+            if [ "$part" = "vendor" ] && [ -d "$WORKDIR/tree_fb/vendor" ]; then
+              find "$WORKDIR/tree_fb/vendor" -mindepth 1 -maxdepth 1 ! -name 'lib*' -exec rm -rf {} + || true
+            fi
           done
           if [ -d "$WORKDIR/tree_fb/system/system/framework" ]; then
             shopt -s dotglob

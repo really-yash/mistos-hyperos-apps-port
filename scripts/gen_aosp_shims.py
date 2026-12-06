@@ -25,6 +25,13 @@ public final class MiuiSettings {
     }
 }
 """,
+    "com/xiaomi/analytics/internal/util/SystemProperties.java": """package com.xiaomi.analytics.internal.util;
+public final class SystemProperties {
+    public static String get(String key) {
+        return miui.cloud.os.SystemProperties.get(key);
+    }
+}
+""",
     "com/xiaomi/mimotion/MimotionUtils.java": """package com.xiaomi.mimotion;
 public final class MimotionUtils {
     public static boolean isEnabled() { return false; }
@@ -57,6 +64,74 @@ public final class IXiaomiAccountServiceProxy {
     public static String getEncryptedUserId(IBinder binder, Account account) { return null; }
 }
 """,
+    "com/xiaomi/onetrack/OneTrack.java": """package com.xiaomi.onetrack;
+import android.content.Context;
+import java.util.Map;
+public class OneTrack {
+    public enum Mode { APP, SDK }
+    public static OneTrack createInstance(Context ctx, Configuration cfg) { return new OneTrack(); }
+    public static void setAccessNetworkEnable(Context ctx, boolean enable) {}
+    public void setCommonProperty(Map props) {}
+    public static void setDebugMode(boolean debug) {}
+    public static void setTestMode(boolean test) {}
+    public void track(String event, Map params) {}
+    public void trackServiceQualityEvent(ServiceQualityEvent event) {}
+}
+""",
+    "com/xiaomi/onetrack/Configuration.java": """package com.xiaomi.onetrack;
+public class Configuration {
+    public static class Builder {
+        public Configuration build() { return new Configuration(); }
+        public Builder setAppId(String appId) { return this; }
+        public Builder setAutoTrackActivityAction(boolean auto) { return this; }
+        public Builder setChannel(String channel) { return this; }
+        public Builder setExceptionCatcherEnable(boolean enable) { return this; }
+        public Builder setInternational(boolean intl) { return this; }
+        public Builder setMode(OneTrack.Mode mode) { return this; }
+        public Builder setUseCustomPrivacyPolicy(boolean custom) { return this; }
+    }
+}
+""",
+    "com/xiaomi/onetrack/ServiceQualityEvent.java": """package com.xiaomi.onetrack;
+import java.util.Map;
+public class ServiceQualityEvent {
+    public enum ResultType { FAILED, SUCCESS, TIMEOUT }
+    public static class Builder {
+        public ServiceQualityEvent build() { return new ServiceQualityEvent(); }
+        public Builder setDuration(Long d) { return this; }
+        public Builder setExceptionTag(String tag) { return this; }
+        public Builder setExtraParams(Map params) { return this; }
+        public Builder setHost(String host) { return this; }
+        public Builder setPath(String path) { return this; }
+        public Builder setRequestTimestamp(Long ts) { return this; }
+        public Builder setResponseCode(Integer code) { return this; }
+        public Builder setResultType(ResultType rt) { return this; }
+        public Builder setRetryCount(Integer count) { return this; }
+        public Builder setScheme(String scheme) { return this; }
+    }
+}
+""",
+    "com/xiaomi/settingsdk/backup/CloudBackupServiceBase.java": """package com.xiaomi.settingsdk.backup;
+import android.app.IntentService;
+import android.content.Intent;
+public abstract class CloudBackupServiceBase extends IntentService {
+    public CloudBackupServiceBase() { super("CloudBackupServiceBase"); }
+    @Override
+    protected void onHandleIntent(Intent intent) {}
+}
+""",
+    "com/xiaomi/settingsdk/backup/data/SettingItem.java": """package com.xiaomi.settingsdk.backup.data;
+public class SettingItem<T> {
+    public Object getValue() { return null; }
+}
+""",
+    "com/xiaomi/settingsdk/backup/data/DataPackage.java": """package com.xiaomi.settingsdk.backup.data;
+import org.json.JSONObject;
+public class DataPackage {
+    public void addKeyJson(String key, JSONObject json) {}
+    public SettingItem get(String key) { return null; }
+}
+""",
     "miui/accounts/ExtraAccountManager.java": """package miui.accounts;
 import android.accounts.Account;
 import android.content.Context;
@@ -68,11 +143,73 @@ public final class ExtraAccountManager {
 public interface IFreeformCallback {}
 """,
     "miui/app/MiuiFreeFormManager.java": """package miui.app;
+import java.util.Collections;
+import java.util.List;
 public class MiuiFreeFormManager {
     public static class MiuiFreeFormStackInfo {
         public int stackId = -1;
         public String packageName = "";
     }
+    public static List<MiuiFreeFormStackInfo> getAllFreeFormStackInfosOnDisplay(int displayId) {
+        return Collections.emptyList();
+    }
+}
+""",
+    "miui/app/backup/BackupManager.java": """package miui.app.backup;
+import android.content.Context;
+public class BackupManager {
+    private static final BackupManager INST = new BackupManager();
+    public static BackupManager getBackupManager(Context ctx) { return INST; }
+    public void setIsNeedBeKilled(boolean kill) {}
+}
+""",
+    "miui/app/backup/BackupMeta.java": """package miui.app.backup;
+import android.os.Build;
+public class BackupMeta {
+    public int getAppVersionCode() { return 0; }
+    public String getAppVersionName() { return ""; }
+    public long getCreateTime() { return 0L; }
+    public String getDeviceName() { return Build.DEVICE; }
+    public int getFeature() { return 0; }
+    public int getMetaVersion() { return 0; }
+    public String getMiuiVersion() { return ""; }
+    public String getPackageName() { return ""; }
+    public int getVersion() { return 0; }
+}
+""",
+    "miui/app/backup/FullBackupAgent.java": """package miui.app.backup;
+import android.app.backup.BackupAgent;
+import android.app.backup.BackupDataInput;
+import android.app.backup.BackupDataOutput;
+import android.app.backup.FullBackupDataOutput;
+import android.content.Context;
+import android.os.ParcelFileDescriptor;
+import java.io.IOException;
+public class FullBackupAgent extends BackupAgent {
+    public void addAttachedFile(String path) {}
+    @Override
+    protected void attachBaseContext(Context base) { super.attachBaseContext(base); }
+    protected int tarAttaches(String path, FullBackupDataOutput data, int flag) { return 0; }
+    protected int onAttachRestore(BackupMeta meta, ParcelFileDescriptor fd, String path) { return 0; }
+    protected int onRestoreEnd(BackupMeta meta) { return 0; }
+    @Override
+    public void onBackup(ParcelFileDescriptor oldState, BackupDataOutput data, ParcelFileDescriptor newState) throws IOException {}
+    @Override
+    public void onRestore(BackupDataInput data, int appVersionCode, ParcelFileDescriptor newState) throws IOException {}
+}
+""",
+    "miui/cloud/content/MiSyncPolicyResolver.java": """package miui.cloud.content;
+import android.accounts.Account;
+public final class MiSyncPolicyResolver {
+    public static long getMiSyncPauseToTime(Account account) { return 0L; }
+    public static void setMiSyncPauseToTime(Account account, long time) {}
+    public static void setMiSyncResume(Account account) {}
+}
+""",
+    "miui/cloud/os/ServiceManager.java": """package miui.cloud.os;
+import android.os.IBinder;
+public final class ServiceManager {
+    public static IBinder getService(String name) { return null; }
 }
 """,
     "miui/app/IMiuiFreeFormManager.java": """package miui.app;
@@ -199,11 +336,14 @@ public interface SyncInfoProvider {
 """,
     "miui/cloud/sync/SyncInfoProviderBase.java": """package miui.cloud.sync;
 import android.content.Context;
+import android.net.Uri;
 public class SyncInfoProviderBase implements SyncInfoProvider {
     public int getSyncedCount(Context ctx) { return 0; }
     public int getUnSyncedSecretCount(Context ctx) { return 0; }
     public int getUnsyncedCount(Context ctx) { return 0; }
     public int getWifiOnlyUnsyncedCount(Context ctx) { return 0; }
+    public boolean isDebug() { return false; }
+    public int queryCount(Context ctx, Uri uri, String sel, String[] args) { return 0; }
 }
 """,
     "miui/cloud/sync/providers/SyncProviders.java": """package miui.cloud.sync.providers;
@@ -271,13 +411,32 @@ public final class SyncStateChangedHelper {
     public static void setSyncChanged(Context ctx, String a, String b, boolean on) {}
 }
 """,
+    "miui/content/pm/PreloadedAppPolicy.java": """package miui.content.pm;
+import android.content.Context;
+import android.content.pm.IPackageInstallObserver2;
+public final class PreloadedAppPolicy {
+    public static boolean installPreloadedDataApp(Context ctx, String pkg, IPackageInstallObserver2 obs, int flags) {
+        return false;
+    }
+}
+""",
     "miui/content/res/IconCustomizer.java": """package miui.content.res;
 import android.content.pm.PackageItemInfo;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.Drawable;
 public final class IconCustomizer {
+    public static BitmapDrawable generateIconStyleDrawable(Drawable d, boolean b) { return null; }
     public static String getAnimatingIconRelativePath(PackageItemInfo info, String a, String b) { return null; }
     public static String getFancyIconRelativePath(PackageItemInfo info, String a, String b) { return null; }
     public static String getMamlAdaptiveIconRelativePath(PackageItemInfo info, String a, String b) { return null; }
     public static boolean isModIconEnabledForPackageName(String pkg) { return false; }
+}
+""",
+    "miui/hardware/display/DisplayFeatureManager.java": """package miui.hardware.display;
+public class DisplayFeatureManager {
+    private static final DisplayFeatureManager INST = new DisplayFeatureManager();
+    public static DisplayFeatureManager getInstance() { return INST; }
+    public void setScreenEffect(int mode, int value) {}
 }
 """,
     "miui/content/res/ThemeNativeUtils.java": """package miui.content.res;
@@ -307,10 +466,20 @@ public final class Build {
     public static final String DEVICE = android.os.Build.DEVICE;
     public static final boolean IS_ALPHA_BUILD = false;
     public static final boolean IS_DEVELOPMENT_VERSION = false;
-    public static final boolean IS_INTERNATIONAL_BUILD = false;
+    public static final boolean IS_GLOBAL_BUILD = true;
+    public static final boolean IS_INTERNATIONAL_BUILD = true;
+    public static final boolean IS_MIPAD = false;
     public static final boolean IS_STABLE_VERSION = true;
     public static final boolean IS_TABLET = false;
-    public static String getRegion() { return "CN"; }
+    public static boolean checkRegion(String region) { return region != null && region.equalsIgnoreCase(getRegion()); }
+    public static String getRegion() { return "IN"; }
+}
+""",
+    "miui/provider/ExtraNetwork.java": """package miui.provider;
+import android.content.Context;
+public final class ExtraNetwork {
+    public static boolean isMobileRestrict(Context ctx, String pkg) { return false; }
+    public static boolean isWifiRestrict(Context ctx, String pkg) { return false; }
 }
 """,
     "miui/os/UserHandle.java": """package miui.os;
@@ -361,6 +530,7 @@ public class HapticFeedbackUtil {
     public boolean performHapticFeedback(VibrationAttributes va, int type, double d, String s) { return false; }
     public boolean performHapticFeedback(VibrationAttributes va, int type, boolean b) { return false; }
     public boolean performHapticFeedback(VibrationAttributes va, int type, boolean b, int i) { return false; }
+    public boolean performHapticFeedback(String effect, boolean b) { return false; }
     public void release() {}
     public void stop() {}
 }
@@ -380,6 +550,19 @@ public final class HashUtils {
             return "";
         }
     }
+}
+""",
+    "miui/util/ReflectionUtils.java": """package miui.util;
+public final class ReflectionUtils {
+    public static Object getStaticObjectField(Class<?> clazz, String fieldName, Class<?> fieldClazz) { return null; }
+}
+""",
+    "miui/util/FeatureParser.java": """package miui.util;
+public final class FeatureParser {
+    public static boolean getBoolean(String name, boolean def) { return def; }
+    public static int getInteger(String name, int def) { return def; }
+    public static String getString(String name) { return ""; }
+    public static boolean hasFeature(String name, int type) { return false; }
 }
 """,
     "miuix/navigator/adapter/CategoryImpl.java": """package miuix.navigator.adapter;
@@ -408,14 +591,46 @@ SYNC_PROVIDERS = [
     "WifiSyncInfoProvider",
 ]
 
+PRIVACY_DATA_GETTERS = [
+    ("android_id", "AndroidIdGetter"),
+    ("bluetooth_address", "BluetoothAddressGetter"),
+    ("bluetooth_name", "BluetoothNameGetter"),
+    ("bssid", "BSSIDGetter"),
+    ("configured_ssids", "ConfiguredSSIDsGetter"),
+    ("device_id", "DeviceIdGetter"),
+    ("iccid", "ICCIDGetter"),
+    ("imsi", "IMSIGetter"),
+    ("line_1_number", "Line1NumberGetter"),
+    ("mac_address", "MacAddressGetter"),
+    ("mccmnc", "MCCMNCGetter"),
+    ("miui_device_id", "MiuiDeviceIdGetter"),
+    ("mobile_data_enable", "MobileDataEnableGetter"),
+    ("network_mccmnc", "NetworkMCCMNCGetter"),
+    ("oaid", "OAIDGetter"),
+    ("sim_in_service", "SimInServiceGetter"),
+    ("ssid", "SSIDGetter"),
+    ("sub_id", "SubIdGetter"),
+]
+
 
 def compile_shims_dex(work_dir: Path, android_jar: Path, d8_bin: Path) -> Path:
     src_dir = work_dir / "src"
+    stub_src_dir = work_dir / "stub_src"
+    stub_cls_dir = work_dir / "stub_classes"
     cls_dir = work_dir / "classes"
     out_dir = work_dir / "dex"
-    for d in (src_dir, cls_dir, out_dir):
+    for d in (src_dir, stub_src_dir, stub_cls_dir, cls_dir, out_dir):
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True, exist_ok=True)
+
+    # Compile-time-only AOSP hidden interface stub (present in framework bootclasspath at runtime)
+    pm_stub = stub_src_dir / "android/content/pm/IPackageInstallObserver2.java"
+    pm_stub.parent.mkdir(parents=True, exist_ok=True)
+    pm_stub.write_text("package android.content.pm;\npublic interface IPackageInstallObserver2 {}\n")
+    subprocess.run(
+        ["javac", "--release", "11", "-cp", str(android_jar), "-d", str(stub_cls_dir), str(pm_stub)],
+        check=True,
+    )
 
     for rel_path, code in SHIM_SOURCES.items():
         if rel_path.endswith("SyncProviders.java"):
@@ -433,11 +648,19 @@ def compile_shims_dex(work_dir: Path, android_jar: Path, d8_bin: Path) -> Path:
             f"public class {sp} extends SyncInfoProviderBase {{}}\n"
         )
 
+    for subpkg, cls_name in PRIVACY_DATA_GETTERS:
+        gp = src_dir / "com/xiaomi/account/privacy_data" / subpkg / f"{cls_name}.java"
+        gp.parent.mkdir(parents=True, exist_ok=True)
+        gp.write_text(
+            f"package com.xiaomi.account.privacy_data.{subpkg};\n"
+            f"public class {cls_name} {{}}\n"
+        )
+
     java_files = [str(p) for p in sorted(src_dir.rglob("*.java"))]
     subprocess.run(
         [
             "javac", "--release", "11",
-            "-cp", str(android_jar),
+            "-cp", f"{android_jar}:{stub_cls_dir}",
             "-d", str(cls_dir),
             *java_files,
         ],
