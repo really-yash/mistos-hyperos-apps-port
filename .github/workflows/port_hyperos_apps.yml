@@ -11,7 +11,7 @@ on:
       fallback_rom_url:
         description: "Fallback Xiaomi air ROM URL for any apps omitted or DEX-less (e.g. Weather / DEX Gallery)"
         required: false
-        default: "https://downloads.sourceforge.net/project/miui-greeshan-repack/HyperOS2/Redmi-13C-air/greeshan.by_Redmi13C_5G_air_OS2.0.208.0.VGQINXM_15.0_99c03.zip"
+        default: "https://sourceforge.net/projects/miui-greeshan-repack/files/HyperOS2/Redmi-13C-air/greeshan.by_Redmi13C_5G_air_OS2.0.208.0.VGQINXM_15.0_99c03.zip/download"
         type: string
 
 env:
@@ -156,6 +156,7 @@ jobs:
 
       - name: Download & extract Fallback ROM (only for missing/DEX-less apps)
         if: ${{ inputs.fallback_rom_url != '' }}
+        continue-on-error: true
         env:
           WORKDIR: ${{ steps.prep.outputs.workdir }}
           FB_URL: ${{ inputs.fallback_rom_url }}
