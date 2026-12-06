@@ -193,7 +193,7 @@ def readelf_needed(so_path: Path):
 def collect_rom_libs(rom_tree: Path):
     """Map .so basename -> list of Paths in extracted ROM partitions."""
     lib_map = {}
-    for part in ["product", "system", "system_ext", "mi_ext", "vendor"]:
+    for part in ["product", "product/pangu/system", "product/pangu", "system_ext", "system", "mi_ext", "vendor"]:
         for libdir_name in ["lib64", "lib"]:
             d = rom_tree / part / libdir_name
             if not d.is_dir():
@@ -220,12 +220,77 @@ def collect_rom_privapp_xmls(rom_tree: Path, target_pkgs: set):
     return snippets
 
 
+def discover_rom_inventory(rom_tree: Path):
+    """Find all APKs matching weather/gallery/file/framework across the entire ROM tree."""
+    all_interesting = []
+    framework_apks = []
+    for apk_path in sorted(rom_tree.rglob("*.apk")):
+        s = str(apk_path.relative_to(rom_tree)).lower()
+        if "overlay" in s:
+            continue
+        if any(k in s for k in ["framework", "miuisystem", "miui-res", "ext-res", "miuix", "com.miui.rom", "com.miui.core", "miui.system"]):
+            framework_apks.append(apk_path)
+        if any(k in s for k in ["weather", "gallery", "mediaeditor", "fileexplorer", "filemanager", "files"]):
+            badge = aapt2_badging(apk_path)
+            all_interesting.append((str(apk_path.relative_to(rom_tree)), badge["package"], badge["version_name"]))
+    return framework_apks, all_interesting
+
+
+def install_apktool_frameworks(rom_tree: Path, framework_apks: list):
+    """Install framework APKs (including package 0x12 MIUI resource APK) into apktool."""
+    installed = []
+    seen = set()
+    # Explicitly search for package id 18 (0x12) among framework/app APKs if not already obvious
+    candidates = list(framework_apks)
+    for extra_glob in ["framework/*.apk", "priv-app/*/*.apk", "app/*/*.apk"]:
+        for part in ["system", "system_ext", "product", "product/pangu/system", "mi_ext"]:
+            base = rom_tree / part
+            if base.is_dir():
+                for p in base.glob(extra_glob):
+                    if p not in seen and any(k in str(p).lower() for k in ["miui", "hyper", "xiaomi", "framework", "ext"]):
+                        candidates.append(p)
+
+    # First ensure standard framework-res.apk is installed cleanly
+    candidates.sort(key=lambda p: (
+        "framework-res.apk" not in p.name,
+        "framework" not in str(p).lower(),
+        str(p),
+    ))
+    for p in candidates:
+        if p in seen or not p.is_file():
+            continue
+        seen.add(p)
+        res = run_cmd(["apktool", "if", str(p)], check=False)
+        if res.returncode == 0:
+            installed.append(f"{p.relative_to(rom_tree)} -> OK")
+        else:
+            installed.append(f"{p.relative_to(rom_tree)} -> FAIL")
+
+    # Also locate which APK owns package id 18 (0x12) if still missing
+    fw_home = Path.home() / ".local/share/apktool/framework"
+    if not (fw_home / "18.apk").exists():
+        for apk_path in sorted(rom_tree.rglob("*.apk")):
+            if apk_path in seen or "overlay" in str(apk_path).lower():
+                continue
+            r = run_cmd(["aapt2", "dump", "packagename", str(apk_path)], check=False)
+            # Quick check with aapt2 dump resources header
+            r2 = subprocess.run(
+                f"aapt2 dump resources '{apk_path}' 2>/dev/null | head -n 5",
+                shell=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            if "id=12 " in r2.stdout or "PackageGroup id=0x12" in r2.stdout or "id=18 " in r2.stdout:
+                res = run_cmd(["apktool", "if", str(apk_path)], check=False)
+                installed.append(f"[0x12 FOUND] {apk_path.relative_to(rom_tree)} -> {'OK' if res.returncode == 0 else 'FAIL'}")
+                break
+    return installed
+
+
 def find_target_apks(rom_tree: Path):
     """Find target APKs across extracted partitions using folder hints + aapt2 badging."""
     candidates = []
     all_hints = {h for s in TARGET_SPECS.values() for h in s["dir_hints"]}
 
-    for part in ["product", "system_ext", "system", "mi_ext"]:
+    for part in ["product", "product/pangu/system", "system_ext", "system", "mi_ext"]:
         part_dir = rom_tree / part
         if not part_dir.is_dir():
             continue
@@ -756,13 +821,15 @@ def build_mistos_dt_package(apps_meta: list, dt_root: Path, staged_apps_dir: Pat
         "    $(LOCAL_PATH)/configs/sysconfig/hyperos-apps-hiddenapi-allowlist.xml:$(TARGET_COPY_OUT_PRODUCT)/etc/sysconfig/hyperos-apps-hiddenapi-allowlist.xml",
     ])
 
-    if extra_libs:
-        lib_dir = dt_root / "prebuilts/lib64"
-        lib_dir.mkdir(parents=True, exist_ok=True)
-        for lp in extra_libs:
-            shutil.copy2(lp, lib_dir / lp.name)
-            mk_lines[-1] += " \\"
-            mk_lines.append(f"    $(LOCAL_PATH)/prebuilts/lib64/{lp.name}:$(TARGET_COPY_OUT_PRODUCT)/lib64/{lp.name}")
+    for app in apps_meta:
+        mod_name = app["module_name"]
+        app_lib_dir = dt_root / "prebuilts" / mod_name / "lib/arm64"
+        if app_lib_dir.is_dir():
+            for lp in sorted(app_lib_dir.glob("*.so")):
+                mk_lines[-1] += " \\"
+                mk_lines.append(
+                    f"    $(LOCAL_PATH)/prebuilts/{mod_name}/lib/arm64/{lp.name}:$(TARGET_COPY_OUT_PRODUCT)/priv-app/{mod_name}/lib/arm64/{lp.name}"
+                )
 
     (dt_root / "hyperos_apps.mk").write_text("\n".join(mk_lines) + "\n")
 
@@ -783,16 +850,8 @@ def main():
         d.mkdir(parents=True, exist_ok=True)
 
     pk8, x509 = ensure_signing_key(work_dir / "keys")
-    # Install base ROM frameworks into apktool so HyperOS resources decode cleanly
-    for fw_cand in [
-        rom_tree / "system/framework/framework-res.apk",
-        rom_tree / "system_ext/framework/framework-ext-res.apk",
-        rom_tree / "product/framework/framework-ext-res.apk",
-        rom_tree / "system/framework/framework-ext-res.apk",
-        rom_tree / "system_ext/priv-app/miui-framework/miui-framework.apk",
-    ]:
-        if fw_cand.is_file():
-            run_cmd(["apktool", "if", str(fw_cand)], check=False)
+    framework_apks, interesting_apks = discover_rom_inventory(rom_tree)
+    fw_if_results = install_apktool_frameworks(rom_tree, framework_apks)
 
     rom_lib_map = collect_rom_libs(rom_tree)
     fw_files, fw_classes = list_rom_framework_jars(rom_tree)
@@ -805,8 +864,14 @@ def main():
         f"ROM Tree: {rom_tree}",
         f"Found Target APKs: {len(apps)}",
         "",
-        "--- HyperOS Framework Jars Detected in Base ROM ---",
+        "--- Apktool Framework Registration ---",
     ]
+    for r in fw_if_results:
+        report.append(f"  * {r}")
+    report.extend(["", "--- Interesting APKs Found (weather/gallery/file) ---"])
+    for relp, ppkg, pver in interesting_apks:
+        report.append(f"  * {relp} | pkg={ppkg} | ver={pver}")
+    report.extend(["", "--- HyperOS Framework Jars Detected in Base ROM ---"])
     for fw in fw_files:
         report.append(f"  * {fw.relative_to(rom_tree)}")
 
