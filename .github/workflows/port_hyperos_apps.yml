@@ -34,32 +34,55 @@ jobs:
     if: ${{ inputs.mode == 'inspect_release' }}
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect crash classes in release APKs
+      - name: Inspect flagship/AI feature gates in Gallery & MediaEditor
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=5 update -qq
-          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends -qq openjdk-21-jdk-headless unzip
-          mkdir -p /tmp/insp/{apktool,me,fe}
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends -qq openjdk-21-jdk-headless unzip python3
+          mkdir -p /tmp/insp/{apktool,me,gal}
           gh release download --repo iBotPeaches/Apktool --pattern 'apktool_*.jar' --dir /tmp/insp/apktool
           JAR=$(find /tmp/insp/apktool -name 'apktool_*.jar' | head -n1)
-          gh release download hyperos4-apps-latest -R "${{ github.repository }}" -p 'MiMediaEditor.apk' -p 'MIUIFileExplorer.apk' -D /tmp/insp
+          gh release download hyperos4-apps-latest -R "${{ github.repository }}" -p 'MiMediaEditor.apk' -p 'MIUIGalleryGlobal.apk' -D /tmp/insp
           java -Xmx4g -jar "$JAR" d -r -f -o /tmp/insp/me /tmp/insp/MiMediaEditor.apk >/dev/null
-          java -Xmx4g -jar "$JAR" d -r -f -o /tmp/insp/fe /tmp/insp/MIUIFileExplorer.apk >/dev/null
-          echo "=== MiMediaEditor getOrCreateActivityResourcesStructLocked ==="
-          grep -rn "getOrCreateActivityResourcesStructLocked" /tmp/insp/me/smali* || true
-          for rel in cd/c.smali cd/f.smali hd/a.smali hd/b.smali; do
-            f=$(find /tmp/insp/me/smali* -path "*/$rel" | head -n1 || true)
-            echo "--- $rel ($f) ---"
-            [ -n "$f" ] && cat "$f" || true
-          done
-          echo "=== MIUIFileExplorer APP_PERM_EDITOR ==="
-          grep -rn "APP_PERM_EDITOR" /tmp/insp/fe/smali* || true
-          for f in $(grep -rl "startNewAppPermsManager" /tmp/insp/fe/smali* || true); do
-            echo "--- $f ---"
-            cat "$f"
-          done
+          java -Xmx4g -jar "$JAR" d -r -f -o /tmp/insp/gal /tmp/insp/MIUIGalleryGlobal.apk >/dev/null
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          def audit_tree(name, root: Path):
+              print(f"\n================ {name} ================")
+              fp_keys = set()
+              sp_keys = set()
+              ai_methods = set()
+              device_checks = []
+              for sf in sorted(root.glob("smali*/**/*.smali")):
+                  txt = sf.read_text(errors="ignore")
+                  rel = str(sf.relative_to(root))
+                  # FeatureParser keys (string constant right before invoke FeatureParser)
+                  for m in re.finditer(r'const-string\s+v\d+,\s+"([^"]+)"\s+(?:const/\S+\s+[^\n]+\s+)?invoke-static[^;]+Lmiui/util/FeatureParser;->', txt):
+                      fp_keys.add(m.group(1))
+                  # SystemProperties keys
+                  for m in re.finditer(r'const-string\s+[vp]\d+,\s+"([^"]+)"[^;\n]{0,120}\n\s*invoke-static[^;]+SystemProperties;->get', txt):
+                      k = m.group(1)
+                      if any(x in k for x in ["gallery", "media", "aigc", "camera", "miui", "product", "device", "model", "soc", "hardware", "chip", "ai", "hdr", "dolphin"]):
+                          sp_keys.add(k)
+                  # AIGC / AI feature support methods
+                  for m in re.finditer(r'\.method[^\n]*(isSupport(?:Ai|Aigc|AI|Erase|Sky|Expand|Clean|Matting|Portrait|Watermark|Remover|Magic|Hazy|Cutout|Reflection|Hd|Ultra|Dynamic|Photo|Filter|Gallery)[^\s\(]*\([^\)]*\)\w+)', txt, re.I):
+                      ai_methods.add(f"{rel} :: {m.group(1)}")
+                  # Device whitelist arrays or Build.DEVICE comparisons
+                  if ("sget-object" in txt and "Build;->DEVICE" in txt) or "isSupportAigc" in txt or "AigcManager" in txt or "isGlobalDevice" in txt:
+                      if len(device_checks) < 80:
+                          device_checks.append(rel)
+              print("FeatureParser keys:", sorted(fp_keys)[:100])
+              print("SystemProperties keys:", sorted(sp_keys)[:100])
+              print("AI/Flagship isSupport methods:", sorted(ai_methods)[:120])
+              print("Device/AIGC classes:", device_checks[:60])
+
+          audit_tree("MiMediaEditor", Path("/tmp/insp/me"))
+          audit_tree("MIUIGalleryGlobal", Path("/tmp/insp/gal"))
+          PY
 
   port-apps:
     if: ${{ inputs.mode != 'inspect_release' }}
