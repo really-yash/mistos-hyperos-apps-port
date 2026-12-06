@@ -9,9 +9,9 @@ on:
         default: "https://twds.dl.sourceforge.net/project/portmods-air/HyperOS4/AIR.OS4.0.0.8.XONCNXM.A17PORT.zip?viasf=1&fid=34eaf3926a6535cb&e=1796633841&st=LyrvgK-zNMAiI2wPDvHsYQ"
         type: string
       fallback_rom_url:
-        description: "Fallback Xiaomi air ROM URL for any apps omitted or DEX-less (e.g. Weather / DEX Gallery)"
+        description: "Fallback Xiaomi HyperOS Global OTA URL for any apps omitted or DEX-less in primary (Weather / DEX Gallery)"
         required: false
-        default: "https://sourceforge.net/projects/miui-greeshan-repack/files/HyperOS2/Redmi-13C-air/greeshan.by_Redmi13C_5G_air_OS2.0.208.0.VGQINXM_15.0_99c03.zip/download"
+        default: "https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com/OS3.0.310.0.WPOINXM/tornado_in_global-ota_full-OS3.0.310.0.WPOINXM-user-16.0-8cdfa30df6.zip"
         type: string
 
 env:
