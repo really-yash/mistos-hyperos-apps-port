@@ -51,37 +51,49 @@ jobs:
           import re
           from pathlib import Path
 
-          def audit_tree(name, root: Path):
-              print(f"\n================ {name} ================")
-              fp_keys = set()
-              sp_keys = set()
-              ai_methods = set()
-              device_checks = []
-              for sf in sorted(root.glob("smali*/**/*.smali")):
-                  txt = sf.read_text(errors="ignore")
-                  rel = str(sf.relative_to(root))
-                  # FeatureParser keys (string constant right before invoke FeatureParser)
-                  for m in re.finditer(r'const-string\s+v\d+,\s+"([^"]+)"\s+(?:const/\S+\s+[^\n]+\s+)?invoke-static[^;]+Lmiui/util/FeatureParser;->', txt):
-                      fp_keys.add(m.group(1))
-                  # SystemProperties keys
-                  for m in re.finditer(r'const-string\s+[vp]\d+,\s+"([^"]+)"[^;\n]{0,120}\n\s*invoke-static[^;]+SystemProperties;->get', txt):
-                      k = m.group(1)
-                      if any(x in k for x in ["gallery", "media", "aigc", "camera", "miui", "product", "device", "model", "soc", "hardware", "chip", "ai", "hdr", "dolphin"]):
-                          sp_keys.add(k)
-                  # AIGC / AI feature support methods
-                  for m in re.finditer(r'\.method[^\n]*(isSupport(?:Ai|Aigc|AI|Erase|Sky|Expand|Clean|Matting|Portrait|Watermark|Remover|Magic|Hazy|Cutout|Reflection|Hd|Ultra|Dynamic|Photo|Filter|Gallery)[^\s\(]*\([^\)]*\)\w+)', txt, re.I):
-                      ai_methods.add(f"{rel} :: {m.group(1)}")
-                  # Device whitelist arrays or Build.DEVICE comparisons
-                  if ("sget-object" in txt and "Build;->DEVICE" in txt) or "isSupportAigc" in txt or "AigcManager" in txt or "isGlobalDevice" in txt:
-                      if len(device_checks) < 80:
-                          device_checks.append(rel)
-              print("FeatureParser keys:", sorted(fp_keys)[:100])
-              print("SystemProperties keys:", sorted(sp_keys)[:100])
-              print("AI/Flagship isSupport methods:", sorted(ai_methods)[:120])
-              print("Device/AIGC classes:", device_checks[:60])
+          me = Path("/tmp/insp/me")
+          gal = Path("/tmp/insp/gal")
 
-          audit_tree("MiMediaEditor", Path("/tmp/insp/me"))
-          audit_tree("MIUIGalleryGlobal", Path("/tmp/insp/gal"))
+          print("=== MIUIGalleryGlobal key feature classes ===")
+          for rel in [
+              "com/miui/gallery/domain/DeviceFeature.smali",
+              "com/miui/gallery/util/FeatureUtil.smali",
+              "com/miui/gallery/util/BaseFeatureUtil.smali",
+              "com/miui/gallery/util/FilterSkyEntranceUtils.smali",
+              "com/miui/os/Device.smali",
+              "com/miui/gallery/search/utils/SearchClipManager.smali",
+              "com/miui/gallery/search/utils/depend/AiCoreSupportHelper.smali",
+          ]:
+              for f in gal.glob(f"smali*/{rel}"):
+                  print(f"\n--- {f.relative_to(gal)} ---")
+                  print(f.read_text()[:6000])
+
+          print("\n=== MiMediaEditor AI / Flagship feature gate scan ===")
+          # Search obfuscated & non-obfuscated classes for flagship Xiaomi codenames / AIGC capability switches
+          codenames = ("houji", "shennong", "aurora", "xuanyuan", "haotian", "fuxi", "nuwa", "ishtar", "corot", "duchamp", "vermeer", "manet", "rodin", "dada", "degas", "rothko", "zorn", "miro")
+          hits = []
+          for sf in sorted(me.glob("smali*/**/*.smali")):
+              txt = sf.read_text(errors="ignore")
+              rel = str(sf.relative_to(me))
+              if any(c in txt.lower() for c in codenames) or "Build;->DEVICE" in txt or "Build;->MODEL" in txt or "ro.product" in txt:
+                  cnt = sum(1 for c in codenames if c in txt.lower())
+                  if cnt >= 2 or "ro.product" in txt or ("sget-object" in txt and "Build;->DEVICE" in txt):
+                      hits.append((cnt, rel, txt))
+          hits.sort(reverse=True)
+          print(f"Found {len(hits)} device-check files in MiMediaEditor:")
+          for cnt, rel, txt in hits[:25]:
+              print(f"\n--- [{cnt} codenames] {rel} ---")
+              lines = [l for l in txt.splitlines() if l.strip()]
+              print("\n".join(lines[:120]))
+
+          # Also check AIGC / AI Editor capability checks (smali/com/miui/mediaeditor & smali_classes2/com/miui/mediaeditor)
+          print("\n=== MiMediaEditor com/miui/mediaeditor* classes with AIGC / Erase / Expand / Device / Cloud ===")
+          for sf in sorted(me.glob("smali*/com/miui/mediaeditor/**/*.smali")):
+              txt = sf.read_text(errors="ignore")
+              rel = str(sf.relative_to(me))
+              if any(k in rel.lower() for k in ["aigc", "ai_", "device", "feature", "support", "compat", "cloud", "config", "eraser", "expand", "sky", "portrait", "watermark"]):
+                  methods = re.findall(r'\.method[^\n]+', txt)
+                  print(f"{rel}: {len(methods)} methods -> {methods[:8]}")
           PY
 
   port-apps:
