@@ -54,46 +54,35 @@ jobs:
           me = Path("/tmp/insp/me")
           gal = Path("/tmp/insp/gal")
 
-          print("=== MIUIGalleryGlobal key feature classes ===")
-          for rel in [
-              "com/miui/gallery/domain/DeviceFeature.smali",
-              "com/miui/gallery/util/FeatureUtil.smali",
-              "com/miui/gallery/util/BaseFeatureUtil.smali",
-              "com/miui/gallery/util/FilterSkyEntranceUtils.smali",
-              "com/miui/os/Device.smali",
-              "com/miui/gallery/search/utils/SearchClipManager.smali",
-              "com/miui/gallery/search/utils/depend/AiCoreSupportHelper.smali",
-          ]:
-              for f in gal.glob(f"smali*/{rel}"):
-                  print(f"\n--- {f.relative_to(gal)} ---")
-                  print(f.read_text()[:6000])
-
-          print("\n=== MiMediaEditor AI / Flagship feature gate scan ===")
-          # Search obfuscated & non-obfuscated classes for flagship Xiaomi codenames / AIGC capability switches
-          codenames = ("houji", "shennong", "aurora", "xuanyuan", "haotian", "fuxi", "nuwa", "ishtar", "corot", "duchamp", "vermeer", "manet", "rodin", "dada", "degas", "rothko", "zorn", "miro")
-          hits = []
+          print("=== 1. ALL Build.DEVICE references in MiMediaEditor ===")
           for sf in sorted(me.glob("smali*/**/*.smali")):
-              txt = sf.read_text(errors="ignore")
               rel = str(sf.relative_to(me))
-              if any(c in txt.lower() for c in codenames) or "Build;->DEVICE" in txt or "Build;->MODEL" in txt or "ro.product" in txt:
-                  cnt = sum(1 for c in codenames if c in txt.lower())
-                  if cnt >= 2 or "ro.product" in txt or ("sget-object" in txt and "Build;->DEVICE" in txt):
-                      hits.append((cnt, rel, txt))
-          hits.sort(reverse=True)
-          print(f"Found {len(hits)} device-check files in MiMediaEditor:")
-          for cnt, rel, txt in hits[:25]:
-              print(f"\n--- [{cnt} codenames] {rel} ---")
-              lines = [l for l in txt.splitlines() if l.strip()]
-              print("\n".join(lines[:120]))
+              if any(x in rel for x in ["/google/", "/xiaomi/market", "/xiaomi/passport", "/okhttp", "/bumptech/", "/bytedance/"]):
+                  continue
+              txt = sf.read_text(errors="ignore")
+              if "Build;->DEVICE" in txt or "Lmiui/os/Build;->IS_INTERNATIONAL_BUILD" in txt or "Lmiui/os/Build;->IS_GLOBAL_BUILD" in txt:
+                  print(f"\n--- {rel} ---")
+                  for i, line in enumerate(txt.splitlines(), 1):
+                      if any(k in line for k in ["Build;->DEVICE", "IS_INTERNATIONAL_BUILD", "IS_GLOBAL_BUILD", "getRegion", ".method ", "->b([Ljava/lang/String;)", "mt/b;->", "hp/a;->", "ft/l", "jt/b"]):
+                          print(f"  L{i}: {line.strip()}")
 
-          # Also check AIGC / AI Editor capability checks (smali/com/miui/mediaeditor & smali_classes2/com/miui/mediaeditor)
-          print("\n=== MiMediaEditor com/miui/mediaeditor* classes with AIGC / Erase / Expand / Device / Cloud ===")
+          print("\n=== 2. Check MiMediaEditor AI photo editor availability gates (remove/erase/expand/deblur/superportrait/aibeautify/ai_composition/enhance/matting/reflection/glare) ===")
           for sf in sorted(me.glob("smali*/com/miui/mediaeditor/**/*.smali")):
               txt = sf.read_text(errors="ignore")
               rel = str(sf.relative_to(me))
-              if any(k in rel.lower() for k in ["aigc", "ai_", "device", "feature", "support", "compat", "cloud", "config", "eraser", "expand", "sky", "portrait", "watermark"]):
-                  methods = re.findall(r'\.method[^\n]+', txt)
-                  print(f"{rel}: {len(methods)} methods -> {methods[:8]}")
+              if re.search(r'(?:aigc|erase|remove|expand|deblur|superportrait|aibeautify|ai_composition|matting|reflection|glare|sky)', rel, re.I):
+                  for m in re.finditer(r'(\.method[^\n]*(?:Support|Enable|Avail|Show|Visible|Check|Local|Cloud|Need|Can)[^\n]*\n(?:[^\n]*\n){0,25}?\.end method)', txt, re.I):
+                      print(f"\n[{rel}]\n{m.group(1)[:600]}")
+
+          print("\n=== 3. MIUIGalleryGlobal DeviceTools + WhiteList + BaseBuildUtil ===")
+          for rel in [
+              "com/miui/gallery/domain/DeviceTools.smali",
+              "com/miui/gallery/util/BaseBuildUtil.smali",
+              "com/miui/gallery/domain/WhiteList.smali",
+          ]:
+              for f in gal.glob(f"smali*/{rel}"):
+                  print(f"\n--- {f.relative_to(gal)} ---")
+                  print(f.read_text()[:4000])
           PY
 
   port-apps:
