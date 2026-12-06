@@ -3,6 +3,14 @@ name: Port HyperOS 4 Apps for MistOS 17
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "Workflow mode: full (port from ROMs) or inspect_release (fast crash smali check)"
+        required: false
+        default: "full"
+        type: choice
+        options:
+          - full
+          - inspect_release
       rom_url:
         description: "Primary HyperOS 4 ROM URL"
         required: true
@@ -21,7 +29,39 @@ permissions:
   contents: write
 
 jobs:
+  inspect-release:
+    if: ${{ inputs.mode == 'inspect_release' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Inspect crash classes in release APKs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends -qq openjdk-21-jdk-headless unzip
+          mkdir -p /tmp/insp/{apktool,me,fe}
+          gh release download --repo iBotPeaches/Apktool --pattern 'apktool_*.jar' --dir /tmp/insp/apktool
+          JAR=$(find /tmp/insp/apktool -name 'apktool_*.jar' | head -n1)
+          gh release download hyperos4-apps-latest -R "${{ github.repository }}" -p 'MiMediaEditor.apk' -p 'MIUIFileExplorer.apk' -D /tmp/insp
+          java -Xmx4g -jar "$JAR" d -r -f -o /tmp/insp/me /tmp/insp/MiMediaEditor.apk >/dev/null
+          java -Xmx4g -jar "$JAR" d -r -f -o /tmp/insp/fe /tmp/insp/MIUIFileExplorer.apk >/dev/null
+          echo "=== MiMediaEditor getOrCreateActivityResourcesStructLocked ==="
+          grep -rn "getOrCreateActivityResourcesStructLocked" /tmp/insp/me/smali* || true
+          for rel in cd/c.smali cd/f.smali hd/a.smali hd/b.smali; do
+            f=$(find /tmp/insp/me/smali* -path "*/$rel" | head -n1 || true)
+            echo "--- $rel ($f) ---"
+            [ -n "$f" ] && cat "$f" || true
+          done
+          echo "=== MIUIFileExplorer APP_PERM_EDITOR ==="
+          grep -rn "APP_PERM_EDITOR" /tmp/insp/fe/smali* || true
+          for f in $(grep -rl "startNewAppPermsManager" /tmp/insp/fe/smali* || true); do
+            echo "--- $f ---"
+            cat "$f"
+          done
+
   port-apps:
+    if: ${{ inputs.mode != 'inspect_release' }}
     name: "Audit & Port Gallery / Weather / File Manager"
     runs-on: ubuntu-24.04
     timeout-minutes: 90
